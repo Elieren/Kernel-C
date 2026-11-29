@@ -31,6 +31,9 @@
 #define FS_ERR_DISK_IO -8         // ошибка чтения/записи диска
 #define FS_ERR_NOT_INITIALIZED -9 // файловая система не инициализирована
 #define FS_ERR_DISK_TOO_SMALL -10 // диск не позволяет построить корректный том FAT16 (мало/слишком много кластеров)
+#define FS_ERR_BUSY -11           // файл редактирует другая задача
+
+#define FS_NO_WRITER -1 // файл никто не редактирует
 
 #define FS_HAS_CHILDREN 1
 #define FS_NO_CHILDREN 0
@@ -39,7 +42,7 @@ typedef struct
 {
     char name[FS_NAME_MAX]; // имя файла или папки (без точки)
     char ext[FS_EXT_MAX];   // расширение для файлов, пусто для директорий
-    int16_t parent;         // индекс родительского каталога (FS_ROOT_IDX для корня), -1 для корня
+    int16_t parent;         // номер слота родителя (не id: id даёт fs_get_parent_idx), -1 для корня
     uint16_t first_cluster; // для файлов: первый кластер, для папок — 0
     uint32_t size;          // размер файла в байтах (0 для директорий)
     uint8_t used;           // 1 — запись занята
@@ -94,5 +97,11 @@ int fs_read_file_in_dir(const char *name, const char *ext, int parent, void *buf
 
 int fs_get_parent_idx(int idx);
 int fs_build_path(int idx, char *buf, size_t size);
+
+/* Досрочно освободить файл, занятый текущей задачей (id из fs_find_in_dir). */
+int fs_unclaim(int id);
+
+/* Освободить все файлы, занятые задачей pid. Без блокировок. */
+void fs_release(int pid);
 
 #endif // FS_H

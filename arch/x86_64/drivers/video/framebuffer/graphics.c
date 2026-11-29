@@ -460,6 +460,15 @@ static void gfx_backspace(void)
     gfx_draw_all_from_cells();
 }
 
+/* Заливает цветом целую ячейку символа. Размер берётся из GLYPH_W/GLYPH_H,
+ * поэтому при смене высоты глифа ничего больше править не нужно. */
+static void gfx_fill_cell(int x0, int y0, uint32_t color)
+{
+    for (int row = 0; row < GLYPH_H; row++)
+        for (int col = 0; col < GLYPH_W; col++)
+            gfx_put_pixel_backbuffer((uint32_t)(x0 + col), (uint32_t)(y0 + row), color);
+}
+
 static void gfx_draw_all_from_cells(void)
 {
     if (!g_cells)
@@ -475,23 +484,8 @@ static void gfx_draw_all_from_cells(void)
             point_t p = glyph_pixel_pos(gx, gy, CELL_SW, CELL_SH, SCREEN_MARGIN, /*scale*/ 1);
             if (ch == 0)
             {
-                const uint8_t glyph_bool[16][1] = {
-                    {0xFF},
-                    {0xFF},
-                    {0xFF},
-                    {0xFF},
-                    {0xFF},
-                    {0xFF},
-                    {0xFF},
-                    {0xFF},
-                    {0xFF},
-                    {0xFF},
-                    {0xFF},
-                    {0xFF},
-                    {0xFF},
-                    {0xFF},
-                };
-                gfx_draw_glyph(*glyph_bool, p.x, p.y, color, 1);
+                /* стираем всю ячейку GLYPH_W x GLYPH_H */
+                gfx_fill_cell((int)p.x, (int)p.y, color);
             }
             else
             {

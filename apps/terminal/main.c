@@ -32,6 +32,7 @@ void s_memset(void *p, unsigned char v, size_t n);
 /* история */
 void history_load(void);
 void history_save(void);
+static void history_unclaim(void);
 void history_add(const char *cmd);
 void history_nav_up(void);
 void history_nav_down(void);
@@ -51,8 +52,10 @@ void show_prompt(void);
 #define THROW_AN_EXCEPTION 300
 #define SYSCALL_CHDIR 500
 #define SYSCALL_GETCWD 501
+#define SYSCALL_FS_FIND_IN_DIR 604
 #define SYSCALL_FS_WRITE_FILE_IN_DIR 608
 #define SYSCALL_FS_READ_FILE_IN_DIR 609
+#define SYSCALL_FS_UNCLAIM 612
 
 #define WHITE 0x00FFFFFF
 #define BLACK 0x00000000
@@ -210,6 +213,7 @@ void _start(void)
                 else
                 {
                     /* -- внешняя программа -- */
+                    history_add(input_buf); /* до запуска: программа не пересечётся с записью history */
                     unsigned long pid = _do_syscall_task_create(input_buf);
                     if (pid == 0)
                     {
@@ -226,7 +230,6 @@ void _start(void)
                     }
                     else
                     {
-                        history_add(input_buf);
                         child_pid = pid;
 
                         /*
@@ -405,8 +408,28 @@ void history_save(void)
     }
 
     if (pos > 0)
+    {
         _do_syscall_fs_write_file(hist_fname, hist_fext, FS_ROOT_IDX,
                                   hist_fbuf, (unsigned long)pos);
+        history_unclaim();
+    }
+}
+
+/* Терминал живёт долго: отдаём history сразу после записи, а не при выходе */
+static void history_unclaim(void)
+{
+    long id, ret;
+    register unsigned long r10 asm("r10") = 0; /* запись не копируем */
+    asm volatile("int $0x80"
+                 : "=a"(id)
+                 : "a"((unsigned long)SYSCALL_FS_FIND_IN_DIR), "D"(hist_fname),
+                   "S"(hist_fext), "d"((unsigned long)FS_ROOT_IDX), "r"(r10)
+                 : "rcx", "r11", "memory");
+    if (id >= 0)
+        asm volatile("int $0x80"
+                     : "=a"(ret)
+                     : "a"((unsigned long)SYSCALL_FS_UNCLAIM), "D"(id)
+                     : "rcx", "r11", "memory");
 }
 
 void history_add(const char *cmd)

@@ -888,6 +888,9 @@ static uintptr_t syscall_dispatch(const struct syscall_regs *regs)
             (size_t)regs->r8,
             (size_t *)(uintptr_t)regs->r9);
 
+    case SYSCALL_FS_UNCLAIM:
+        return (uintptr_t)fs_unclaim((int)regs->rdi);
+
     default:
         panic("UNKNOWN_SYSCALL", false, true);
         return (uintptr_t)-1;

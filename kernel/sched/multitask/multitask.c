@@ -228,11 +228,10 @@ static task_t *pick_next(uint32_t cpu)
     if (cur && (cur->state == TASK_RUNNING || cur->state == TASK_READY))
         return cur;
 
-    /* fallback: init-задача */
-    if (cur == NULL && cpu == 0)
-        return &init_task;
-
-    return NULL;
+    /* Текущая задача убита, а готовых нет: уходим на idle этого ядра. Иначе она
+     * продолжит исполняться, не будет удалена и не освободит свои файлы. */
+    task_t *idle = smp_idle_task(cpu);
+    return idle ? idle : &init_task;
 }
 
 static void add_to_zombie_list(task_t *t);
@@ -445,6 +444,8 @@ static void free_task_resources(task_t *t)
     if (!t || t == &init_task)
         return;
 
+    fs_release(t->pid); /* удаление зомби: в том числе убитой или упавшей задачи */
+
     /* Блоки кучи, выданные задаче SYSCALL_MALLOC и не освобождённые ею:
        без этого они утекают из кучи ядра навсегда.
        Заголовок блока лежит на user-странице и мог быть испорчен задачей —
@@ -644,6 +645,7 @@ void task_exit(int exit_code)
         return;
     }
 
+    fs_release(cur->pid); /* штатное завершение: освобождаем сразу */
     cur->exit_code = exit_code;
     cur->state = TASK_ZOMBIE;
     add_to_zombie_list(cur);
