@@ -51,7 +51,7 @@ QEMU_RUN := qemu-system-x86_64 -m 512M -smp $(SMP_CPUS) -drive file=$(IMG),forma
 # Цели
 # =============================================================================
 
-.PHONY: all clean builddir run debug help disk image build
+.PHONY: all clean builddir run debug help disk image build apps
 
 # Цель по умолчанию
 all: builddir $(BUILD_KERNEL)
@@ -59,6 +59,15 @@ all: builddir $(BUILD_KERNEL)
 # Создание директорий для сборки
 builddir:
 	@mkdir -p  $(BUILD_DIR) $(BOOT_DIR)
+
+# Пользовательские приложения. -B: пересобирать всегда, чтобы не остались ELF
+# со старым ABI после изменения общих заголовков. libsys — не приложение, а общая
+# библиотека заголовков, её пропускаем
+apps:
+	@for app in apps/*/; do
+		[ "$$(basename "$$app")" != libsys ] || continue
+		[ ! -f "$$app/Makefile" ] || $(MAKE) -s -B -C "$$app"
+	done
 
 # Debug-сборка с отладочной информацией + упаковка на диск с GRUB + запуск
 debug: EXTRA_CFLAGS = $(DEBUG_CFLAGS)
@@ -82,7 +91,7 @@ disk:
 	@echo "Disk created: $(IMG) (100MB)"
 
 # Сборка полного загрузочного диска: раздел FAT16 + GRUB + ядро (+ приложения)
-image: builddir $(BUILD_KERNEL)
+image: builddir $(BUILD_KERNEL) apps
 	@echo "Building disk image with GRUB..."
 	rm -f $(IMG)
 	truncate -s 100M $(IMG)
@@ -101,6 +110,7 @@ image: builddir $(BUILD_KERNEL)
 
 	sudo mkdir -p $(MOUNT_DIR)/bin
 	sudo mkdir -p $(MOUNT_DIR)/boot_d
+	sudo mkdir -p $(MOUNT_DIR)/dev
 	sudo mkdir -p $(MOUNT_DIR)/boot/grub
 
 	for app in apps/*/; do
@@ -157,6 +167,7 @@ help:
 	@echo "  run      - Builds the kernel, packs it onto the disk along with GRUB, and boots it in QEMU"
 	@echo "  build    - Builds the kernel and packs it onto the disk along with GRUB, without starting QEMU"
 	@echo "  image    - Recreates the fs_test.img disk from scratch: partitions it as FAT16, installs GRUB, and copies the kernel onto it"
+	@echo "  apps     - Rebuilds all user applications"
 	@echo "  disk     - Creates an empty 100MB virtual disk named fs_test.img"
 	@echo "  clean    - Removes all files and folders created during the build (object files, kernel, iso, disk)"
 	@echo "  help     - Shows this list"

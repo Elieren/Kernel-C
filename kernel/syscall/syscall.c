@@ -1,11 +1,11 @@
 // syscall.c
 #include "syscall.h"
+#include "mm/malloc/malloc.h"
+#include "kernel/sched/multitask/multitask.h"
 #include "mm/paging/paging.h"
 #include "kernel/time/timer.h"
 #include "kernel/power/power.h"
-#include "drivers/input/keyboard/keyboard.h"
-#include "fs/fat16/fs.h"
-#include "kernel/time/clock/clock.h"
+#include "fs/vfs/vfs.h"
 #include "lib/graphics/formatting/formatting.h"
 #include "drivers/video/video.h"
 #include "kernel/panic/panic.h"
@@ -19,379 +19,83 @@
 #include <asm/cpu.h>
 #include "lib/sync/spinlock/spinlock.h"
 
-extern volatile uint32_t seconds;
-
-#define MAX_PATH_DIRS 16
-
-static int resolve_dir_path(const char *path, uint32_t start_idx, int *out_idx)
+/* Команду без '/' ищем в каталогах из /boot_d/path.rc, без него — в /bin */
+static void *load_program(const char *name, size_t *size)
 {
-    if (!path || path[0] == '\0')
-        return FS_ERR_INVALID_ARG;
+    if (strchr(name, '/'))
+        return vfs_load(name, size);
 
-    uint32_t idx = start_idx;
-    const char *p = path;
+    char fallback[] = "/bin";
+    char *list = vfs_load("/boot_d/path.rc", NULL);
+    char *save = NULL;
+    void *file = NULL;
 
-    if (p[0] == '/')
+    for (char *dir = strtok_r(list ? list : fallback, "; \t\r\n", &save);
+         dir && !file; dir = strtok_r(NULL, "; \t\r\n", &save))
     {
-        idx = FS_ROOT_IDX;
-        while (*p == '/')
-            p++;
+        char root_dir[VFS_PATH_MAX], path[VFS_PATH_MAX];
+        if (vfs_path_join("/", dir, root_dir) == VFS_OK &&
+            vfs_path_join(root_dir, name, path) == VFS_OK)
+            file = vfs_load(path, size);
     }
 
-    while (*p)
-    {
-        char comp[FS_NAME_MAX + 1];
-        size_t i = 0;
-        while (p[i] && p[i] != '/')
-        {
-            if (i >= FS_NAME_MAX)
-                return FS_ERR_INVALID_ARG;
-            comp[i] = p[i];
-            i++;
-        }
-        comp[i] = '\0';
-
-        p += i;
-        while (*p == '/')
-            p++;
-
-        fs_entry_t entry;
-        int found = fs_find_in_dir(comp, NULL, (int)idx, &entry);
-        if (found < 0)
-            return found;
-        if (!entry.is_dir)
-            return FS_ERR_NOT_DIR;
-
-        idx = (uint32_t)found;
-    }
-
-    *out_idx = (int)idx;
-    return FS_OK;
+    free(list);
+    return file;
 }
 
-static int get_path_dirs(int *out_dirs, int max_dirs)
-{
-    int n = 0;
-
-    int boot_idx = fs_find_in_dir("boot_d", NULL, FS_ROOT_IDX, NULL);
-
-    fs_entry_t entry;
-    int path_idx = (boot_idx >= 0)
-                       ? fs_find_in_dir("path", "rc", boot_idx, &entry)
-                       : -1;
-
-    if (path_idx < 0 || entry.size == 0)
-    {
-        // нет /boot_d/path.rc — поведение по умолчанию: только /bin
-        int bin_idx = fs_find_in_dir("bin", NULL, FS_ROOT_IDX, NULL);
-        if (bin_idx < 0)
-            return 0;
-        out_dirs[n++] = bin_idx;
-        return n;
-    }
-
-    char *buf = (char *)malloc(entry.size + 1);
-    if (!buf)
-        return 0;
-
-    if (fs_read_file_in_dir("path", "rc", boot_idx, buf, entry.size, NULL) != 0)
-    {
-        free(buf);
-        return 0;
-    }
-    buf[entry.size] = '\0';
-
-    char *saveptr = NULL;
-    char *token = strtok_r(buf, ";", &saveptr);
-    while (token && n < max_dirs)
-    {
-        while (*token == ' ' || *token == '\t' || *token == '\r' || *token == '\n')
-            token++;
-
-        size_t len = strlen(token);
-        while (len > 0 && (token[len - 1] == ' ' || token[len - 1] == '\t' ||
-                           token[len - 1] == '\r' || token[len - 1] == '\n'))
-            token[--len] = '\0';
-
-        if (*token != '\0' && *token != '#')
-        {
-            int dir_idx;
-            if (resolve_dir_path(token, (uint32_t)FS_ROOT_IDX, &dir_idx) == FS_OK)
-                out_dirs[n++] = dir_idx;
-        }
-
-        token = strtok_r(NULL, ";", &saveptr);
-    }
-
-    free(buf);
-
-    if (n == 0)
-    {
-        // path.rc есть, но ни один каталог не разрешился — fallback на /bin
-        int bin_idx = fs_find_in_dir("bin", NULL, FS_ROOT_IDX, NULL);
-        if (bin_idx >= 0)
-            out_dirs[n++] = bin_idx;
-    }
-
-    return n;
-}
-
-static int split_name_ext(const char *fullname,
-                          char *name_out, size_t name_out_sz,
-                          char *ext_out, size_t ext_out_sz)
-{
-    if (!fullname || !name_out || !ext_out || name_out_sz == 0 || ext_out_sz == 0)
-        return FS_ERR_INVALID_ARG;
-
-    // Ищем последнее вхождение символа '.'
-    const char *dot = strrchr(fullname, '.');
-
-    if (dot && dot > fullname)
-    {
-        // Вычисляем длину имени (разница указателей) и расширения
-        size_t nlen = (size_t)(dot - fullname);
-        size_t elen = strlen(dot + 1);
-
-        if (nlen >= name_out_sz || elen >= ext_out_sz)
-            return FS_ERR_INVALID_ARG;
-
-        memcpy(name_out, fullname, nlen);
-        name_out[nlen] = '\0';
-
-        memcpy(ext_out, dot + 1, elen);
-        ext_out[elen] = '\0';
-    }
-    else
-    {
-        size_t len = strlen(fullname);
-        if (len >= name_out_sz)
-            return FS_ERR_INVALID_ARG;
-
-        memcpy(name_out, fullname, len);
-        name_out[len] = '\0';
-        ext_out[0] = '\0';
-    }
-
-    return FS_OK;
-}
-
-static int resolve_program_path(const char *path,
-                                uint32_t cwd_idx,
-                                int *out_dir_idx,
-                                char *name_out, size_t name_out_sz,
-                                char *ext_out, size_t ext_out_sz)
-{
-    if (!path || path[0] == '\0')
-        return FS_ERR_INVALID_ARG;
-
-    uint32_t idx = cwd_idx;
-    const char *p = path;
-
-    if (p[0] == '/')
-    {
-        idx = FS_ROOT_IDX;
-        while (*p == '/')
-            p++;
-    }
-
-    if (*p == '\0')
-        return FS_ERR_INVALID_ARG; // путь указывает на каталог, а не на файл
-
-    char comp[FS_NAME_MAX + 1];
-
-    for (;;)
-    {
-        size_t i = 0;
-        while (p[i] && p[i] != '/')
-        {
-            if (i >= FS_NAME_MAX)
-                return FS_ERR_INVALID_ARG;
-            comp[i] = p[i];
-            i++;
-        }
-        comp[i] = '\0';
-
-        const char *rest = p + i;
-        while (*rest == '/')
-            rest++;
-
-        if (*rest == '\0')
-        {
-            int rc = split_name_ext(comp, name_out, name_out_sz, ext_out, ext_out_sz);
-            if (rc != FS_OK)
-                return rc;
-
-            *out_dir_idx = (int)idx;
-            return FS_OK;
-        }
-
-        fs_entry_t entry;
-        int found = fs_find_in_dir(comp, NULL, (int)idx, &entry);
-        if (found < 0)
-            return found;
-        if (!entry.is_dir)
-            return FS_ERR_NOT_DIR;
-
-        idx = (uint32_t)found;
-        p = rest;
-    }
-}
-
-uint64_t load_and_run_program(const char *str)
-{
-    if (!str || str[0] == '\0')
-        return -1;
-
-// Токенизация cmdline
 #define MAX_ARGC 64
-    char tmp_cmd[1024];
-    size_t cmdlen = strlen(str);
-    if (cmdlen >= sizeof(tmp_cmd))
-        cmdlen = sizeof(tmp_cmd) - 1;
-    memcpy(tmp_cmd, str, cmdlen);
-    tmp_cmd[cmdlen] = '\0';
 
-    char *argv_storage[MAX_ARGC];
+uint64_t load_and_run_program(const char *cmdline)
+{
+    char cmd[1024];
+    strncpy(cmd, cmdline, sizeof(cmd) - 1);
+    cmd[sizeof(cmd) - 1] = '\0';
+
+    char *argv[MAX_ARGC];
+    char *save = NULL;
     int argc = 0;
-    char *p = tmp_cmd;
-    while (*p && argc < MAX_ARGC)
-    {
-        while (*p == ' ')
-            p++;
-        if (*p == '\0')
-            break;
-        argv_storage[argc++] = p;
-        while (*p && *p != ' ')
-            p++;
-        if (*p == '\0')
-            break;
-        *p = '\0';
-        p++;
-    }
-
+    for (char *arg = strtok_r(cmd, " ", &save); arg && argc < MAX_ARGC; arg = strtok_r(NULL, " ", &save))
+        argv[argc++] = arg;
     if (argc == 0)
-        return -1;
-    const char *progname = argv_storage[0];
-
-    // 1. Разрешить путь программы в (каталог, имя, расширение)
-    int dir_idx;
-    char fname[FS_NAME_MAX];
-    char fext[FS_EXT_MAX];
-
-    if (!strchr(progname, '/'))
-    {
-        // Голое имя (без '/') — ищем по PATH из /boot_d/path.rc
-        int path_dirs[MAX_PATH_DIRS];
-        int npaths = get_path_dirs(path_dirs, MAX_PATH_DIRS);
-        if (npaths == 0)
-            return 0;
-
-        // Разбиваем progname на имя и расширение (по последней точке)
-        if (split_name_ext(progname, fname, sizeof(fname), fext, sizeof(fext)) != FS_OK)
-            return 0; // имя команды не помещается в буфер FS_NAME_MAX/FS_EXT_MAX
-
-        dir_idx = -1;
-        for (int i = 0; i < npaths; ++i)
-        {
-            fs_entry_t probe;
-            // Ищем с фактическими fname и fext (пустое расширение допустимо)
-            if (fs_find_in_dir(fname, fext, path_dirs[i], &probe) >= 0 && !probe.is_dir)
-            {
-                dir_idx = path_dirs[i];
-                break;
-            }
-        }
-        if (dir_idx < 0)
-            return 0; // команда не найдена ни в одном каталоге PATH
-    }
-    else
-    {
-        // Путь содержит '/': абсолютный ("/..."), относительный ("./...", "../...", "a/b...")
-        task_t *cur = get_current_task();
-        uint32_t cwd_idx = cur ? cur->cwd_idx : (uint32_t)FS_ROOT_IDX;
-
-        int rc = resolve_program_path(progname, cwd_idx, &dir_idx,
-                                      fname, sizeof(fname),
-                                      fext, sizeof(fext));
-        if (rc != FS_OK)
-            return 0; // путь не найден или некорректен
-    }
-
-    // 2. Найти файл в разрешённом каталоге
-    fs_entry_t entry;
-    int file_idx = fs_find_in_dir(fname, fext, dir_idx, &entry);
-    if (file_idx < 0)
-        return 0; // файл не найден
-    if (entry.is_dir)
-        return 0; // это каталог, а не исполняемый файл
-    if (entry.size == 0)
         return 0;
 
-    // 3. Прочитать ELF-файл целиком во временный буфер
-    void *file_buf = malloc(entry.size);
-    if (!file_buf)
-        return 0;
+    size_t file_size;
+    void *file = load_program(argv[0], &file_size);
+    if (!file)
+        return 0; /* нет такой программы */
 
-    if (fs_read_file_in_dir(fname, fext, dir_idx, file_buf, entry.size, NULL) != 0)
-    {
-        free(file_buf);
-        return 0;
-    }
-
-    // 4. Разобрать ELF и загрузить его PT_LOAD-сегменты в новый буфер образа.
+    /* Разобрать ELF; 2048 байт в хвосте образа — место под argv */
     elf_image_t image;
-    int elf_rc = elf_load_image(file_buf, entry.size, 2048 /* место под argv/строки */, &image);
-    free(file_buf);
+    int elf_rc = elf_load_image(file, file_size, 2048, &image);
+    free(file);
     if (elf_rc != ELF_LOAD_OK)
-        return 0; // битый/неподдерживаемый ELF — отказываемся запускать
-
-    void *user_mem = image.image_base;
-    size_t user_mem_size = image.image_size;
-
-    // 5. Подготовить argv в свободном хвосте образа: разместим массив указателей и строки
-    char *area = (char *)user_mem + image.segments_end;
-    size_t area_size = user_mem_size - image.segments_end;
-    size_t used = 0;
-
-    size_t ptrs_size = (argc + 1) * sizeof(char *);
-    if (used + ptrs_size > area_size)
-    {
-        free(user_mem);
         return 0;
-    }
-    char **argv_user = (char **)(area + used);
-    used += ptrs_size;
+
+    char *area = (char *)image.image_base + image.segments_end;
+    size_t area_size = image.image_size - image.segments_end;
+    size_t used = (argc + 1) * sizeof(char *);
+    char **user_argv = (char **)area;
 
     for (int i = 0; i < argc; ++i)
     {
-        size_t len = strlen(argv_storage[i]) + 1;
+        size_t len = strlen(argv[i]) + 1;
         if (used + len > area_size)
         {
-            free(user_mem);
+            free(image.image_base);
             return 0;
         }
-        char *dst = area + used;
-        memcpy(dst, argv_storage[i], len);
-        argv_user[i] = dst;
-        used += len;
-        /* Выравнивание на 8 байт */
-        size_t pad = (8 - (used & 7)) & 7;
-        if (pad && (used + pad <= area_size))
-            used += pad;
+        user_argv[i] = memcpy(area + used, argv[i], len);
+        used += (len + 7) & ~(size_t)7;
     }
-    argv_user[argc] = NULL;
+    user_argv[argc] = NULL;
 
-    uintptr_t argv_user_ptr = (uintptr_t)argv_user;
-
-    // 6. Создать задачу: точка входа — настоящий e_entry из ELF, а не начало буфера
-    uint64_t pid = utask_create((void (*)(void))(uintptr_t)image.entry, 0, user_mem, user_mem_size, argc, argv_user_ptr, progname,
+    const char *slash = strrchr(argv[0], '/');
+    uint64_t pid = utask_create((void (*)(void))(uintptr_t)image.entry, 0,
+                                image.image_base, image.image_size,
+                                argc, (uintptr_t)user_argv, slash ? slash + 1 : argv[0],
                                 image.regions, image.nregions);
     if (pid == 0)
-    {
-        free(user_mem);
-        return 0;
-    }
-
+        free(image.image_base);
     return pid;
 }
 
@@ -409,7 +113,6 @@ struct syscall_regs
 /* Все адреса из ring-3 проверяются до использования: диапазон целиком в
    user-страницах текущей задачи (user_range_ok), строки — с '\0' в пределах лимита. */
 #define SYS_ERR ((uintptr_t)-1)
-#define USER_PRINT_MAX (1u << 20)
 #define USER_PATH_MAX 4096
 
 static int uptr_ok(const void *p, size_t n)
@@ -426,6 +129,14 @@ static int uptr_w_ok(const void *p, size_t n)
 static int ustr_ok(const char *s, size_t cap)
 {
     return user_str_len(s, cap) >= 0;
+}
+
+#define UPTR(reg) ((void *)(uintptr_t)(reg))
+
+/* Путь из ring-3; NULL, если указатель плохой (VFS вернёт VFS_ERR_INVAL) */
+static const char *upath(uint64_t reg)
+{
+    return ustr_ok(UPTR(reg), USER_PATH_MAX) ? UPTR(reg) : NULL;
 }
 
 static size_t user_block_pages(size_t bytes)
@@ -501,65 +212,6 @@ static uintptr_t syscall_dispatch(const struct syscall_regs *regs)
 {
     switch ((uint32_t)regs->rax)
     {
-    case SYSCALL_PRINT_CHAR_POSITION:
-        video_print_char_position((char)regs->rdi, (uint32_t)regs->rsi,
-                                  (uint32_t)regs->rdx, (uint32_t)regs->r10);
-        return 0;
-
-    case SYSCALL_PRINT_STRING_POSITION:
-        if (!ustr_ok((const char *)(uintptr_t)regs->rdi, USER_PRINT_MAX))
-            return SYS_ERR;
-        video_print_string_position((const char *)(uintptr_t)regs->rdi,
-                                    (uint32_t)regs->rsi, (uint32_t)regs->rdx,
-                                    (uint32_t)regs->r10);
-        return 0;
-
-    case SYSCALL_PRINT_CHAR:
-        video_print_char((char)regs->rdi, (uint32_t)regs->rsi);
-        return 0;
-
-    case SYSCALL_PRINT_STRING:
-        if (!ustr_ok((const char *)(uintptr_t)regs->rdi, USER_PRINT_MAX))
-            return SYS_ERR;
-        video_print_string((const char *)(uintptr_t)regs->rdi, (uint32_t)regs->rsi);
-        return 0;
-
-    case SYSCALL_BACKSPACE:
-        video_backspace();
-        return 0;
-
-    case SYSCALL_GET_TIME:
-        if (regs->rdi && regs->rsi >= sizeof(ClockTime))
-        {
-            if (!uptr_w_ok((void *)(uintptr_t)regs->rdi, 3))
-                return SYS_ERR;
-            uint8_t *buf = (uint8_t *)(uintptr_t)regs->rdi;
-            buf[0] = system_clock.hh;
-            buf[1] = system_clock.mm;
-            buf[2] = system_clock.ss;
-        }
-        return 0;
-
-    case SYSCALL_GET_TIME_UP:
-        return (uintptr_t)seconds;
-
-    case SYSCALL_GET_DATE:
-        if (regs->rdi && regs->rsi >= 4)
-        {
-            if (!uptr_w_ok((void *)(uintptr_t)regs->rdi, 4))
-                return SYS_ERR;
-            uint8_t *buf = (uint8_t *)(uintptr_t)regs->rdi;
-            buf[0] = system_date.day;
-            buf[1] = system_date.month;
-            buf[2] = (uint8_t)(system_date.year & 0xFF);        // год, младший байт
-            buf[3] = (uint8_t)((system_date.year >> 8) & 0xFF); // год, старший байт
-        }
-        return 0;
-
-    case SYSCALL_CLEAN_SCREEN:
-        video_clean_screen();
-        return 0;
-
     case SYSCALL_MALLOC:
     {
         size_t sz = (size_t)regs->rdi;
@@ -683,16 +335,6 @@ static uintptr_t syscall_dispatch(const struct syscall_regs *regs)
         }
         return 0;
 
-    case SYSCALL_GETCHAR:
-    {
-        int c = keyboard_getchar();
-        return (uintptr_t)(c == -1 ? 0 : c);
-    }
-
-    case SYSCALL_SETPOSCURSOR:
-        video_update_cursor((uint8_t)regs->rdi, (uint8_t)regs->rsi);
-        return 0;
-
     case SYSCALL_POWER_OFF:
         power_off();
         return 0;
@@ -702,9 +344,9 @@ static uintptr_t syscall_dispatch(const struct syscall_regs *regs)
         return 0;
 
     case SYSCALL_TASK_CREATE:
-        if (!ustr_ok((const char *)(uintptr_t)regs->rdi, USER_PATH_MAX))
+        if (!upath(regs->rdi))
             return SYS_ERR;
-        return load_and_run_program((const char *)(uintptr_t)regs->rdi);
+        return load_and_run_program(upath(regs->rdi));
 
     case SYSCALL_TASK_LIST:
     {
@@ -779,117 +421,50 @@ static uintptr_t syscall_dispatch(const struct syscall_regs *regs)
         return 0;
 
     case SYSCALL_CHDIR:
-        if (!ustr_ok((const char *)(uintptr_t)regs->rdi, USER_PATH_MAX))
-            return FS_ERR_INVALID_ARG;
-        return (uintptr_t)sys_chdir((const char *)(uintptr_t)regs->rdi);
+        return vfs_chdir(upath(regs->rdi));
 
     case SYSCALL_GETCWD:
-    {
-        if (!regs->rdi || !uptr_w_ok((void *)(uintptr_t)regs->rdi, (size_t)regs->rsi))
+        if (!uptr_w_ok(UPTR(regs->rdi), regs->rsi))
             return SYS_ERR;
-        int result = sys_getcwd((char *)(uintptr_t)regs->rdi, (size_t)regs->rsi);
-        return (result == -1) ? (uintptr_t)-1 : (uintptr_t)result;
-    }
+        return vfs_getcwd(UPTR(regs->rdi), regs->rsi);
 
-    case SYSCALL_GET_CWD_IDX:
-        if (!uptr_w_ok((void *)(uintptr_t)regs->rdi, sizeof(uint32_t)))
-            return FS_ERR_INVALID_ARG;
-        return (uintptr_t)sys_get_cwd_idx((uint32_t *)(uintptr_t)regs->rdi);
+    case SYSCALL_OPEN:
+        return vfs_open(upath(regs->rdi), (int)regs->rsi);
 
-    case SYSCALL_FS_MKDIR:
-        if (!ustr_ok((const char *)(uintptr_t)regs->rdi, FS_NAME_MAX))
-            return FS_ERR_INVALID_ARG;
-        return (uintptr_t)fs_mkdir((const char *)(uintptr_t)regs->rdi, (int)regs->rsi);
+    case SYSCALL_CLOSE:
+        return vfs_close((int)regs->rdi);
 
-    case SYSCALL_FS_RMDIR:
-        return (uintptr_t)fs_rmdir((int)regs->rdi);
+    case SYSCALL_READ:
+        if (regs->rdx && !uptr_w_ok(UPTR(regs->rsi), regs->rdx))
+            return VFS_ERR_INVAL;
+        return vfs_read((int)regs->rdi, UPTR(regs->rsi), regs->rdx);
 
-    case SYSCALL_FS_CREATE_FILE:
-        if (!ustr_ok((const char *)(uintptr_t)regs->rdi, FS_NAME_MAX) ||
-            (regs->rsi && !ustr_ok((const char *)(uintptr_t)regs->rsi, FS_EXT_MAX)))
-            return FS_ERR_INVALID_ARG;
-        if (regs->r10 && !uptr_w_ok((void *)(uintptr_t)regs->r10, sizeof(uint16_t)))
-            return FS_ERR_INVALID_ARG;
-        return (uintptr_t)fs_create_file(
-            (const char *)(uintptr_t)regs->rdi,
-            (const char *)(uintptr_t)regs->rsi,
-            (int)regs->rdx,
-            (uint16_t *)(uintptr_t)regs->r10);
+    case SYSCALL_WRITE:
+        if (regs->rdx && !uptr_ok(UPTR(regs->rsi), regs->rdx))
+            return VFS_ERR_INVAL;
+        return vfs_write((int)regs->rdi, UPTR(regs->rsi), regs->rdx);
 
-    case SYSCALL_FS_REMOVE_ENTRY:
-        return (uintptr_t)fs_remove_entry((int)regs->rdi);
+    case SYSCALL_LSEEK:
+        return vfs_lseek((int)regs->rdi, (long)regs->rsi, (int)regs->rdx);
 
-    case SYSCALL_FS_FIND_IN_DIR:
-        if (!ustr_ok((const char *)(uintptr_t)regs->rdi, FS_NAME_MAX) ||
-            (regs->rsi && !ustr_ok((const char *)(uintptr_t)regs->rsi, FS_EXT_MAX)))
-            return FS_ERR_INVALID_ARG;
-        if (regs->r10 && !uptr_w_ok((void *)(uintptr_t)regs->r10, sizeof(fs_entry_t)))
-            return FS_ERR_INVALID_ARG;
-        return (uintptr_t)fs_find_in_dir(
-            (const char *)(uintptr_t)regs->rdi,
-            (const char *)(uintptr_t)regs->rsi,
-            (int)regs->rdx,
-            (fs_entry_t *)(uintptr_t)regs->r10);
+    case SYSCALL_IOCTL:
+        return vfs_ioctl((int)regs->rdi, (uint32_t)regs->rsi, regs->rdx);
 
-    case SYSCALL_FS_GET_ALL_IN_DIR:
-    {
-        int max = (int)regs->rsi;
-        if (max > FS_MAX_ENTRIES)
-            max = FS_MAX_ENTRIES;
-        if (max > 0 && !uptr_w_ok((void *)(uintptr_t)regs->rdi, (size_t)max * sizeof(fs_entry_t)))
-            return FS_ERR_INVALID_ARG;
-        return (uintptr_t)fs_get_all_in_dir(
-            (fs_entry_t *)(uintptr_t)regs->rdi,
-            max,
-            (int)regs->rdx);
-    }
+    case SYSCALL_READDIR:
+        if (!uptr_w_ok(UPTR(regs->rsi), sizeof(vfs_dirent_t)))
+            return VFS_ERR_INVAL;
+        return vfs_readdir((int)regs->rdi, UPTR(regs->rsi));
 
-    case SYSCALL_FS_READ:
-        if (!uptr_w_ok((void *)(uintptr_t)regs->rsi, (size_t)regs->rdx))
-            return FS_ERR_INVALID_ARG;
-        return (uintptr_t)fs_read(
-            (uint16_t)regs->rdi,
-            (void *)(uintptr_t)regs->rsi,
-            (size_t)regs->rdx);
+    case SYSCALL_UNLINK:
+        return vfs_unlink(upath(regs->rdi));
 
-    case SYSCALL_FS_WRITE:
-        if (!uptr_ok((const void *)(uintptr_t)regs->rsi, (size_t)regs->rdx))
-            return FS_ERR_INVALID_ARG;
-        return (uintptr_t)fs_write(
-            (uint16_t)regs->rdi,
-            (const void *)(uintptr_t)regs->rsi,
-            (size_t)regs->rdx);
+    case SYSCALL_MKDIR:
+        return vfs_mkdir(upath(regs->rdi));
 
-    case SYSCALL_FS_WRITE_FILE_IN_DIR:
-        if (!ustr_ok((const char *)(uintptr_t)regs->rdi, FS_NAME_MAX) ||
-            (regs->rsi && !ustr_ok((const char *)(uintptr_t)regs->rsi, FS_EXT_MAX)))
-            return FS_ERR_INVALID_ARG;
-        if (!uptr_ok((const void *)(uintptr_t)regs->r10, (size_t)regs->r8))
-            return FS_ERR_INVALID_ARG;
-        return (uintptr_t)fs_write_file_in_dir(
-            (const char *)(uintptr_t)regs->rdi,
-            (const char *)(uintptr_t)regs->rsi,
-            (int)regs->rdx,
-            (const void *)(uintptr_t)regs->r10,
-            (size_t)regs->r8);
-
-    case SYSCALL_FS_READ_FILE_IN_DIR:
-        if (!ustr_ok((const char *)(uintptr_t)regs->rdi, FS_NAME_MAX) ||
-            (regs->rsi && !ustr_ok((const char *)(uintptr_t)regs->rsi, FS_EXT_MAX)))
-            return FS_ERR_INVALID_ARG;
-        if (!uptr_w_ok((void *)(uintptr_t)regs->r10, (size_t)regs->r8) ||
-            (regs->r9 && !uptr_w_ok((void *)(uintptr_t)regs->r9, sizeof(size_t))))
-            return FS_ERR_INVALID_ARG;
-        return (uintptr_t)fs_read_file_in_dir(
-            (const char *)(uintptr_t)regs->rdi,
-            (const char *)(uintptr_t)regs->rsi,
-            (int)regs->rdx,
-            (void *)(uintptr_t)regs->r10,
-            (size_t)regs->r8,
-            (size_t *)(uintptr_t)regs->r9);
-
-    case SYSCALL_FS_UNCLAIM:
-        return (uintptr_t)fs_unclaim((int)regs->rdi);
+    case SYSCALL_STAT:
+        if (!uptr_w_ok(UPTR(regs->rsi), sizeof(vfs_stat_t)))
+            return VFS_ERR_INVAL;
+        return vfs_stat(upath(regs->rdi), UPTR(regs->rsi));
 
     default:
         panic("UNKNOWN_SYSCALL", false, true);

@@ -102,6 +102,8 @@ The goal is not to create a fully functional OS, but to understand how its key m
 
 * [X] IDE primary channel works via IRQ14 interrupts (I/O APIC, 8259 fallback).
 
+* [X] VFS, "everything is a file": `open/read/write/lseek/ioctl/readdir/stat/mkdir/unlink` over paths; FAT16 is mounted at `/`, devices (`console`, `keyboard`, `mouse`, `null`, `zero`, `rtc`) at `/dev`; the syscall ABI is `kernel/syscall/syscall.h`.
+
 ## Iist of available commands:
 To view the list of available commands, use the "help" command.
 
@@ -121,6 +123,7 @@ make run
 | `make run` | Build the kernel, pack it into the disk image, and run in QEMU |
 | `make build` | Build the kernel and pack it into the disk image, without starting QEMU |
 | `make debug` | Clean rebuild with debug symbols, pack into the disk image, and run in QEMU |
+| `make apps` | Rebuild all user applications (`apps/*/main.elf`) |
 | `make disk` | Create an empty 100MB virtual disk (`fs_test.img`) |
 | `make clean` | Remove all build artifacts |
 | `make help` | Show available commands |

@@ -492,7 +492,6 @@ task_t *smp_idle_task(uint32_t cpu)
         t->state = TASK_RUNNING;
         t->name = "IDLE";
         t->cpu = (int)cpu;
-        t->cwd_idx = 0;
         t->page_table = NULL;
         t->kstack = stk;
         t->kstack_size = IDLE_STACK_SIZE;

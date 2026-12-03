@@ -824,6 +824,12 @@ void gfx_draw_glyph(const uint8_t *glyph, int x0, int y0, uint32_t color, int sc
     }
 }
 
+static void gfx_get_grid(uint32_t *cols, uint32_t *rows)
+{
+    *cols = g_grid.cols;
+    *rows = g_grid.rows;
+}
+
 const video_ops_t gfx_ops = {
     .name = "framebuffer",
     .init = gfx_init,
@@ -833,6 +839,7 @@ const video_ops_t gfx_ops = {
     .print_string = gfx_put_string,
     .backspace = gfx_backspace,
     .update_cursor = NULL, /* аппаратного курсора нет */
+    .get_grid = gfx_get_grid,
     .clean_screen = gfx_clear_cells,
     .clear = gfx_clear,
     .scroll = gfx_scroll_cells,

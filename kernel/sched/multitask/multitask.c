@@ -99,7 +99,6 @@ void scheduler_init(void)
     init_task.kstack = NULL;
     init_task.kstack_size = 0;
     init_task.next = &init_task;
-    init_task.cwd_idx = FS_ROOT_IDX;
     init_task.page_table = NULL;
     init_task.cpu = 0;
 
@@ -169,7 +168,6 @@ void task_create(void (*entry)(void), size_t stack_size, const char *name)
     t->kstack_size = stack_size;
     t->exit_code = 0;
     t->next = NULL;
-    t->cwd_idx = FS_ROOT_IDX;
     t->name = strdup(name);
     t->page_table = NULL;
     t->cpu = -1;
@@ -773,11 +771,9 @@ uint64_t utask_create(void (*entry)(void),
                                     1); /* ← User mode! */
     t->exit_code = 0;
 
-    task_t *cur = get_current_task();
-    if (cur)
-        t->cwd_idx = cur->cwd_idx;
-    else
-        t->cwd_idx = FS_ROOT_IDX;
+    /* cwd наследуется от родителя, стандартные потоки — консоль */
+    memcpy(t->cwd, get_current_task()->cwd, sizeof(t->cwd));
+    vfs_init_stdio(t);
 
     ring_insert(t);
     spin_unlock_irqrestore(&g_sched_lock, flags);
@@ -849,80 +845,6 @@ void task_kill_foreground(void)
 
     g_foreground_pid = 0;
     spin_unlock_irqrestore(&g_sched_lock, flags);
-}
-
-int sys_chdir(const char *path)
-{
-    task_t *cur = get_current_task();
-    if (!path || !cur || path[0] == '\0')
-        return FS_ERR_INVALID_ARG;
-
-    uint32_t start_idx = (uint32_t)cur->cwd_idx;
-    const char *p = path;
-
-    if (p[0] == '/')
-    {
-        start_idx = FS_ROOT_IDX;
-        while (*p == '/')
-            p++;
-        if (*p == '\0')
-        {
-            cur->cwd_idx = start_idx;
-            return FS_OK;
-        }
-    }
-
-    uint32_t idx = start_idx;
-    char comp[FS_NAME_MAX + 1];
-
-    while (*p)
-    {
-        size_t i = 0;
-        while (*p && *p != '/')
-        {
-            if (i >= FS_NAME_MAX)
-                return FS_ERR_INVALID_ARG;
-            comp[i++] = *p++;
-        }
-        comp[i] = '\0';
-
-        while (*p == '/')
-            p++;
-
-        fs_entry_t entry;
-        int found = fs_find_in_dir(comp, NULL, (int)idx, &entry);
-        if (found < 0)
-            return found;
-        if (!entry.is_dir)
-            return FS_ERR_NOT_DIR;
-
-        idx = (uint32_t)found;
-    }
-
-    cur->cwd_idx = idx;
-    return FS_OK;
-}
-
-int sys_getcwd(char *buf, size_t size)
-{
-    task_t *cur = get_current_task();
-    if (!buf || !cur)
-        return -1;
-
-    if (!fs_build_path(cur->cwd_idx, buf, size))
-        return -1;
-
-    return (int)strlen(buf);
-}
-
-int sys_get_cwd_idx(uint32_t *out_idx)
-{
-    task_t *cur = get_current_task();
-    if (!out_idx || !cur)
-        return FS_ERR_INVALID_ARG;
-
-    *out_idx = cur->cwd_idx;
-    return FS_OK;
 }
 
 void kill_all_tasks(void)

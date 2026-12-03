@@ -52,6 +52,13 @@ void video_update_cursor(uint32_t x, uint32_t y)
         active->update_cursor(x, y);
 }
 
+void video_get_grid(uint32_t *cols, uint32_t *rows)
+{
+    *cols = *rows = 0;
+    if (active && active->get_grid)
+        active->get_grid(cols, rows);
+}
+
 void video_clean_screen(void)
 {
     if (active && active->clean_screen)

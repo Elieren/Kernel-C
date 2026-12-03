@@ -8,6 +8,7 @@
 #include <asm/multitask.h>
 #include <asm/fpu.h>
 #include "mm/uaccess/uaccess.h"
+#include "fs/vfs/vfs.h"
 
 #define KSTACK_SIZE (32 * 1024) /* дефолтный размер стека ядра задачи */
 #define TASK_NAME_MAX 32
@@ -34,9 +35,10 @@ typedef struct task
     size_t user_mem_size;   // размер .user памяти
     void *user_stack;       // отдельный, замапленный буфер под user-mode стек
     size_t user_stack_size; // его размер
-    uint32_t cwd_idx;       /* индекс директории в FS (FS_ROOT_IDX для корня) */
+    char cwd[VFS_PATH_MAX]; /* абсолютный путь; "" — корень */
     char *name;
     uint64_t *page_table;
+    vfs_file_t fds[VFS_MAX_FDS];
     user_alloc_t user_allocs[USER_ALLOC_MAX];                       /* блоки из SYSCALL_MALLOC */
     uint8_t fpu_state[FPU_STATE_SIZE] __attribute__((aligned(16))); /* FXSAVE */
 
@@ -74,10 +76,6 @@ uint64_t utask_create(void (*entry)(void),
                       size_t nregions);
 
 int task_is_alive(int pid);
-
-int sys_chdir(const char *path);
-int sys_getcwd(char *buf, size_t size);
-int sys_get_cwd_idx(uint32_t *out_idx);
 
 void task_set_foreground(int pid);
 void task_kill_foreground(void);

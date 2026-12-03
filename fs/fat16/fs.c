@@ -150,6 +150,7 @@ typedef struct
     uint16_t start_cluster;      // первый кластер данных/содержимого; 0 = не выделен (для корня — всегда 0)
     uint32_t size;
     _Atomic int writer_pid; // FS_NO_WRITER или pid задачи, редактирующей файл
+    uint8_t writers;        // сколько дескрипторов writer_pid держат файл открытым на запись
 } fs_node_t;
 
 static fs_node_t nodes[FS_MAX_ENTRIES];
@@ -175,7 +176,8 @@ static uint32_t g_fat_entry_count; /* = g_count_of_clusters + 2 */
 static uint32_t g_bytes_per_cluster;
 
 static uint16_t fat_table[FAT_MAX_ENTRIES];
-static uint16_t fat_table2[FAT_MAX_ENTRIES]; /* временный буфер, нужен только при монтировании */
+static uint16_t fat_on_disk[FAT_MAX_ENTRIES]; /* то, что уже на диске: save_fat() пишет только отличия */
+static int fat_unknown;                       /* fat_on_disk недостоверна (сбой записи): писать FAT целиком */
 static int fat_dirty = 0;
 
 /* Смещение тома от физического начала диска, в секторах.
@@ -380,41 +382,58 @@ static int fat_copy_valid(const uint16_t *tbl)
 static int load_fat(void)
 {
     int rc1 = disk_read_sectors(g_fat1_lba, g_fat_size_sectors, fat_table);
-    int rc2 = disk_read_sectors(g_fat2_lba, g_fat_size_sectors, fat_table2);
+    int rc2 = disk_read_sectors(g_fat2_lba, g_fat_size_sectors, fat_on_disk);
 
     int v1 = (rc1 == FS_OK) && fat_copy_valid(fat_table);
-    int v2 = (rc2 == FS_OK) && fat_copy_valid(fat_table2);
+    int v2 = (rc2 == FS_OK) && fat_copy_valid(fat_on_disk);
+    fat_unknown = 0;
 
     if (v1 && v2)
     {
-        if (memcmp(fat_table, fat_table2, (size_t)g_fat_entry_count * 2u) != 0)
-            disk_write_sectors(g_fat2_lba, g_fat_size_sectors, fat_table); /* рассинхрон — чиним вторую копию */
+        if (memcmp(fat_table, fat_on_disk, (size_t)g_fat_entry_count * 2u) != 0)
+            fat_unknown = disk_write_sectors(g_fat2_lba, g_fat_size_sectors, fat_table) != FS_OK; /* рассинхрон — чиним вторую копию */
         return FS_OK;
     }
     if (v1)
     {
-        disk_write_sectors(g_fat2_lba, g_fat_size_sectors, fat_table);
+        fat_unknown = disk_write_sectors(g_fat2_lba, g_fat_size_sectors, fat_table) != FS_OK;
         return FS_OK;
     }
     if (v2)
     {
-        memcpy(fat_table, fat_table2, (size_t)g_fat_entry_count * 2u);
-        disk_write_sectors(g_fat1_lba, g_fat_size_sectors, fat_table);
+        memcpy(fat_table, fat_on_disk, (size_t)g_fat_entry_count * 2u);
+        fat_unknown = disk_write_sectors(g_fat1_lba, g_fat_size_sectors, fat_table) != FS_OK;
         return FS_OK;
     }
     return FS_ERR_DISK_IO;
 }
 
+/* Записать изменившиеся секторы: сначала в первую копию, затем во вторую */
 static int save_fat(void)
 {
-    int rc = disk_write_sectors(g_fat1_lba, g_fat_size_sectors, fat_table);
-    if (rc != FS_OK)
-        return rc;
+    const uint8_t *mem = (const uint8_t *)fat_table;
+    uint8_t *disk = (uint8_t *)fat_on_disk;
+    const uint32_t copies[NUM_FATS] = {g_fat1_lba, g_fat2_lba};
 
-    rc = disk_write_sectors(g_fat2_lba, g_fat_size_sectors, fat_table);
-    if (rc != FS_OK)
-        return rc;
+    for (uint32_t i = 0; i < NUM_FATS; ++i)
+    {
+        for (uint32_t s = 0; s < g_fat_size_sectors; ++s)
+        {
+            size_t off = (size_t)s * BYTES_PER_SECTOR;
+            if (!fat_unknown && !memcmp(mem + off, disk + off, BYTES_PER_SECTOR))
+                continue;
 
+            int rc = disk_write_sectors(copies[i] + s, 1, mem + off);
+            if (rc != FS_OK)
+            {
+                fat_unknown = 1; /* следующий вызов перепишет всё */
+                return rc;
+            }
+        }
+    }
+
+    fat_unknown = 0;
+    memcpy(disk, mem, (size_t)g_fat_size_sectors * BYTES_PER_SECTOR);
     fat_dirty = 0;
     return FS_OK;
 }
@@ -964,6 +983,7 @@ static int format_volume(uint32_t volume_sectors)
     memset(fat_table, 0, sizeof(fat_table));
     fat_table[0] = (uint16_t)(0xFF00u | MEDIA_DESCRIPTOR);
     fat_table[1] = FAT_EOF;
+    fat_unknown = 1; /* на диске ещё нет FAT */
     rc = save_fat();
     if (rc != FS_OK)
         return rc;
@@ -1140,6 +1160,7 @@ static int __fs_init(ide_disk_t *disk)
         g_partition_sectors = 0;
         return rc;
     }
+    memcpy(fat_on_disk, fat_table, sizeof(fat_on_disk)); /* load_fat() выровнял копии */
 
     memset(nodes, 0, sizeof(nodes));
     nodes[FS_ROOT_IDX].used = 1;
@@ -1851,6 +1872,231 @@ static int __fs_build_path(int idx, char *buf, size_t size)
     return 1;
 }
 
+/* ===================== Открытые файлы ===================== */
+/* Изменения сразу пишутся в каталог и FAT, поэтому close() и гибель задачи диск не трогают.
+ * После удаления nodes[idx].used = 0, и старые дескрипторы получают ошибку. */
+
+static int is_file(int idx)
+{
+    return fs_initialized && idx > 0 && nodes[idx].used && !nodes[idx].is_dir;
+}
+
+/* Привести цепочку к размеру bytes (минимум один кластер); сокращение не падает */
+static int chain_resize(int idx, uint32_t bytes)
+{
+    uint32_t need = bytes ? (bytes - 1) / g_bytes_per_cluster + 1 : 1;
+    uint16_t cur = nodes[idx].start_cluster;
+
+    if (!cur) /* кластера ещё нет */
+    {
+        cur = alloc_cluster();
+        if (!cur)
+            return FS_ERR_NO_FAT_SPACE;
+        nodes[idx].start_cluster = cur;
+    }
+
+    for (uint32_t i = 1; i < need; ++i)
+    {
+        uint16_t next = walk_chain(cur, 1);
+        if (!next)
+        {
+            next = alloc_cluster();
+            if (!next)
+                return FS_ERR_NO_FAT_SPACE;
+            fat_table[cur] = next;
+            fat_dirty = 1;
+        }
+        cur = next;
+    }
+
+    uint16_t tail = walk_chain(cur, 1);
+    if (tail)
+    {
+        free_cluster_chain(tail);
+        fat_table[cur] = FAT_EOF;
+        fat_dirty = 1;
+    }
+    return FS_OK;
+}
+
+/* Размер и первый кластер — в каталог, затем FAT */
+static int node_commit(int idx)
+{
+    fat_dirent_t de;
+    int rc = dirent_read(nodes[idx].parent_dir_cluster, nodes[idx].dir_slot, &de);
+    if (rc != FS_OK)
+        return rc;
+
+    de.fst_clus_lo = nodes[idx].start_cluster;
+    de.file_size = nodes[idx].size;
+    de.wrt_date = FS_DEFAULT_DATE;
+    de.wrt_time = FS_DEFAULT_TIME;
+
+    rc = dirent_write(nodes[idx].parent_dir_cluster, nodes[idx].dir_slot, &de);
+    return rc != FS_OK ? rc : __fs_sync();
+}
+
+/* Читать или писать n байт с позиции off; при записи buf == NULL — нули */
+static int file_io(uint16_t first, uint32_t off, uint8_t *buf, size_t n, int write)
+{
+    uint16_t cl = walk_chain(first, off / g_bytes_per_cluster);
+    uint8_t sector[BYTES_PER_SECTOR];
+
+    while (n)
+    {
+        if (!cl)
+            return FS_ERR_DISK_IO; /* цепочка короче файла */
+
+        uint32_t in_cluster = off % g_bytes_per_cluster;
+        uint32_t in_sector = off % BYTES_PER_SECTOR;
+        uint64_t lba = cluster_to_lba(cl) + in_cluster / BYTES_PER_SECTOR;
+        size_t chunk = BYTES_PER_SECTOR - in_sector;
+        if (chunk > n)
+            chunk = n;
+
+        if (!write || chunk != BYTES_PER_SECTOR) /* неполный сектор: сохранить остальное */
+        {
+            int rc = disk_read_sectors(lba, 1, sector);
+            if (rc != FS_OK)
+                return rc;
+        }
+
+        if (!write)
+        {
+            memcpy(buf, sector + in_sector, chunk);
+        }
+        else
+        {
+            if (buf)
+                memcpy(sector + in_sector, buf, chunk);
+            else
+                memset(sector + in_sector, 0, chunk);
+
+            int rc = disk_write_sectors(lba, 1, sector);
+            if (rc != FS_OK)
+                return rc;
+        }
+
+        if (buf)
+            buf += chunk;
+        n -= chunk;
+        off += (uint32_t)chunk;
+        if (off % g_bytes_per_cluster == 0)
+            cl = walk_chain(cl, 1);
+    }
+    return FS_OK;
+}
+
+static long __fs_size(int idx)
+{
+    return is_file(idx) ? (long)nodes[idx].size : FS_ERR_NOT_FOUND;
+}
+
+static long __fs_read_at(int idx, uint32_t off, void *buf, size_t n)
+{
+    if (!is_file(idx))
+        return FS_ERR_NOT_FOUND;
+    if (!buf)
+        return FS_ERR_INVALID_ARG;
+    if (off >= nodes[idx].size)
+        return 0;
+    if (n > nodes[idx].size - off)
+        n = nodes[idx].size - off;
+
+    int rc = file_io(nodes[idx].start_cluster, off, buf, n, 0);
+    return rc != FS_OK ? rc : (long)n;
+}
+
+static long __fs_write_at(int idx, uint32_t off, const void *buf, size_t n)
+{
+    if (!is_file(idx))
+        return FS_ERR_NOT_FOUND;
+    if (!buf)
+        return FS_ERR_INVALID_ARG;
+    if (!n)
+        return 0;
+
+    uint64_t limit = (uint64_t)g_count_of_clusters * g_bytes_per_cluster;
+    if (off > limit || n > limit - off || off + (uint64_t)n > UINT32_MAX)
+        return FS_ERR_NO_FAT_SPACE;
+
+    uint32_t size = nodes[idx].size;
+    uint32_t end = off + (uint32_t)n;
+    int rc = chain_resize(idx, end > size ? end : size);
+
+    if (rc == FS_OK && off > size) /* дыра после lseek() за концом — нули */
+        rc = file_io(nodes[idx].start_cluster, size, NULL, off - size, 1);
+    if (rc == FS_OK)
+        rc = file_io(nodes[idx].start_cluster, off, (uint8_t *)buf, n, 1);
+
+    if (rc != FS_OK)
+        chain_resize(idx, size); /* откат цепочки */
+    else if (end > size)
+        nodes[idx].size = end;
+
+    int commit_rc = node_commit(idx);
+    if (rc == FS_OK)
+        rc = commit_rc;
+    return rc != FS_OK ? rc : (long)n;
+}
+
+static int __fs_truncate(int idx)
+{
+    if (!is_file(idx))
+        return FS_ERR_NOT_FOUND;
+
+    nodes[idx].size = 0;
+    int rc = chain_resize(idx, 0);
+    return rc != FS_OK ? rc : node_commit(idx);
+}
+
+/* Занять файл на запись; повторное открытие той же задачей увеличивает счётчик */
+static int __fs_claim(int idx)
+{
+    if (!is_file(idx))
+        return FS_ERR_NOT_FOUND;
+
+    int mine = nodes[idx].writer_pid == get_current_task()->pid;
+    int rc = node_claim(idx);
+    if (rc == FS_OK)
+        nodes[idx].writers = mine ? nodes[idx].writers + 1 : 1;
+    return rc;
+}
+
+/* Снять одно занятие; файл свободен после последнего */
+static void __fs_unclaim(int idx)
+{
+    if (is_file(idx) && nodes[idx].writer_pid == get_current_task()->pid && --nodes[idx].writers == 0)
+        nodes[idx].writer_pid = FS_NO_WRITER;
+}
+
+/* Следующая запись каталога с позиции *slot: 1 — есть, 0 — конец.
+ * Слоты не сдвигаются при удалении, обход не сбивается. */
+static int __fs_readdir(int dir, uint32_t *slot, fs_entry_t *out)
+{
+    if (!fs_initialized)
+        return FS_ERR_NOT_INITIALIZED;
+    if (dir < 0 || !nodes[dir].used || !nodes[dir].is_dir)
+        return FS_ERR_NOT_DIR;
+
+    uint16_t pdc = nodes[dir].start_cluster;
+    fat_dirent_t de;
+    int rc;
+
+    while ((rc = dir_scan_step(pdc, slot, &de)) == 1)
+    {
+        if (pdc != 0 && (is_dot1_entry(&de) || is_dot2_entry(&de)))
+            continue;
+
+        memset(out, 0, sizeof(*out));
+        parse_short_name(de.name, de.nt_res, out->name, FS_NAME_MAX, out->ext, FS_EXT_MAX);
+        out->is_dir = (de.attr & ATTR_DIRECTORY) != 0;
+        out->size = de.file_size;
+        return 1;
+    }
+    return rc < 0 ? FS_ERR_DISK_IO : 0;
+}
+
 void fs_release(int pid)
 {
     /* CAS: слот могли переиспользовать и занять заново, пока мы идём по таблице */
@@ -1914,19 +2160,6 @@ int fs_create_file(const char *name, const char *ext, int parent, uint16_t *out_
 {
     FS_LOCK();
     int __r = to_id(__fs_create_file(name, ext, to_idx(parent), out_cluster));
-    FS_UNLOCK();
-    return __r;
-}
-
-int fs_unclaim(int id)
-{
-    FS_LOCK();
-    int idx = to_idx(id);
-    int __r = (idx < 0 || !nodes[idx].used || nodes[idx].is_dir) ? FS_ERR_INVALID_ARG
-              : node_busy(idx)                                   ? FS_ERR_BUSY
-                                                                 : FS_OK;
-    if (__r == FS_OK)
-        nodes[idx].writer_pid = FS_NO_WRITER;
     FS_UNLOCK();
     return __r;
 }
@@ -2001,6 +2234,61 @@ int fs_build_path(int idx, char *buf, size_t size)
 {
     FS_LOCK();
     int __r = __fs_build_path(to_idx(idx), buf, size);
+    FS_UNLOCK();
+    return __r;
+}
+
+long fs_size(int id)
+{
+    FS_LOCK();
+    long __r = __fs_size(to_idx(id));
+    FS_UNLOCK();
+    return __r;
+}
+
+long fs_read_at(int id, uint32_t off, void *buf, size_t n)
+{
+    FS_LOCK();
+    long __r = __fs_read_at(to_idx(id), off, buf, n);
+    FS_UNLOCK();
+    return __r;
+}
+
+long fs_write_at(int id, uint32_t off, const void *buf, size_t n)
+{
+    FS_LOCK();
+    long __r = __fs_write_at(to_idx(id), off, buf, n);
+    FS_UNLOCK();
+    return __r;
+}
+
+int fs_truncate(int id)
+{
+    FS_LOCK();
+    int __r = __fs_truncate(to_idx(id));
+    FS_UNLOCK();
+    return __r;
+}
+
+int fs_claim(int id)
+{
+    FS_LOCK();
+    int __r = __fs_claim(to_idx(id));
+    FS_UNLOCK();
+    return __r;
+}
+
+void fs_unclaim(int id)
+{
+    FS_LOCK();
+    __fs_unclaim(to_idx(id));
+    FS_UNLOCK();
+}
+
+int fs_readdir(int dir_id, uint32_t *slot, fs_entry_t *out)
+{
+    FS_LOCK();
+    int __r = __fs_readdir(to_idx(dir_id), slot, out);
     FS_UNLOCK();
     return __r;
 }

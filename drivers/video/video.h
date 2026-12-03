@@ -16,6 +16,7 @@ typedef struct
     void (*print_string)(const char *str, uint32_t color);
     void (*backspace)(void);
     void (*update_cursor)(uint32_t x, uint32_t y);
+    void (*get_grid)(uint32_t *cols, uint32_t *rows); /* размер сетки в символах */
 
     /* Очистка:
        clean_screen — текстовая очистка: сбрасывает ячейки/курсор
@@ -50,6 +51,7 @@ void video_print_string_position(const char *str, uint32_t x, uint32_t y, uint32
 void video_print_string(const char *str, uint32_t color);
 void video_backspace(void);
 void video_update_cursor(uint32_t x, uint32_t y);
+void video_get_grid(uint32_t *cols, uint32_t *rows); /* 0 x 0, если видео нет */
 
 void video_clean_screen(void);
 void video_clear(uint32_t color);

@@ -1,22 +1,7 @@
-typedef unsigned long uint64_t;
-
-#define SYSCALL_POWER_OFF 100
-
-void _do_syscall_shutdown(void);
+#include "../libsys/sys.h"
 
 void _start(void)
 {
-    _do_syscall_shutdown();
-
-    for (;;)
-        asm volatile("pause");
-}
-
-void _do_syscall_shutdown(void)
-{
-    asm volatile(
-        "int $0x80"
-        :
-        : "a"(SYSCALL_POWER_OFF)
-        : "rcx", "r11");
+    sys_power_off();
+    sys_exit(0);
 }

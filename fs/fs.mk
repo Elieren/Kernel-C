@@ -3,6 +3,9 @@
 # =============================================================================
 
 FS_C_SRCS := \
+	fs/vfs/vfs.c \
+	fs/vfs/fatfs.c \
+	fs/devfs/devfs.c \
 	fs/fat16/fs.c
 
 SRCS_C += $(FS_C_SRCS)

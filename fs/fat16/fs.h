@@ -98,8 +98,19 @@ int fs_read_file_in_dir(const char *name, const char *ext, int parent, void *buf
 int fs_get_parent_idx(int idx);
 int fs_build_path(int idx, char *buf, size_t size);
 
-/* Досрочно освободить файл, занятый текущей задачей (id из fs_find_in_dir). */
-int fs_unclaim(int id);
+/* ===== Работа с файлом по id ===== */
+
+/* Занять файл на запись за текущей задачей и освободить его */
+int fs_claim(int id);
+void fs_unclaim(int id);
+
+long fs_size(int id);
+long fs_read_at(int id, uint32_t off, void *buf, size_t n);
+long fs_write_at(int id, uint32_t off, const void *buf, size_t n);
+int fs_truncate(int id);
+
+/* Обход каталога: *slot = 0 в начале; 1 — запись получена, 0 — конец */
+int fs_readdir(int dir_id, uint32_t *slot, fs_entry_t *out);
 
 /* Освободить все файлы, занятые задачей pid. Без блокировок. */
 void fs_release(int pid);

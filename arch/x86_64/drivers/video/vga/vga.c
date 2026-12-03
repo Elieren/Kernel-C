@@ -330,6 +330,12 @@ static void vga_fill_rect(int32_t x0, int32_t y0, int32_t x1, int32_t y1, uint32
     (void)color;
 }
 
+static void vga_get_grid(uint32_t *cols, uint32_t *rows)
+{
+    *cols = VGA_WIDTH;
+    *rows = VGA_HEIGHT;
+}
+
 const video_ops_t vga_ops = {
     .name = "vga-text",
     .init = NULL, /* не нужна */
@@ -339,6 +345,7 @@ const video_ops_t vga_ops = {
     .print_string = vga_print_string,
     .backspace = vga_backspace,
     .update_cursor = vga_update_cursor,
+    .get_grid = vga_get_grid,
     .clean_screen = vga_clean_screen,
     .clear = vga_clear,
     .scroll = vga_scroll,
