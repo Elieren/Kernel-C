@@ -14,7 +14,7 @@ typedef struct
     void (*print_char)(char c, uint32_t color);
     void (*print_string_position)(const char *str, uint32_t x, uint32_t y, uint32_t color);
     void (*print_string)(const char *str, uint32_t color);
-    void (*backspace)(void);
+    void (*backspace)(uint32_t n); /* стереть n символов перед курсором, 0 — один */
     void (*update_cursor)(uint32_t x, uint32_t y);
     void (*get_grid)(uint32_t *cols, uint32_t *rows); /* размер сетки в символах */
 
@@ -49,7 +49,7 @@ void video_print_char_position(char c, uint32_t x, uint32_t y, uint32_t color);
 void video_print_char(char c, uint32_t color);
 void video_print_string_position(const char *str, uint32_t x, uint32_t y, uint32_t color);
 void video_print_string(const char *str, uint32_t color);
-void video_backspace(void);
+void video_backspace(uint32_t n); /* 0 — один символ */
 void video_update_cursor(uint32_t x, uint32_t y);
 void video_get_grid(uint32_t *cols, uint32_t *rows); /* 0 x 0, если видео нет */
 

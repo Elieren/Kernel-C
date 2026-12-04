@@ -73,11 +73,8 @@ static void history_add(const char *cmd)
 /* Заменить набранную строку на экране и в буфере */
 static void set_line(const char *text)
 {
-    while (len)
-    {
-        sys_ioctl(1, TIOCBACKSPACE, 0);
-        len--;
-    }
+    if (len)
+        sys_ioctl(1, TIOCBACKSPACE, len);
     sys_strlcpy(line, text, sizeof(line));
     len = sys_strlen(line);
     sys_print(line);

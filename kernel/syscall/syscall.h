@@ -103,7 +103,7 @@ typedef struct
 #define TIOCSETCOLOR 1  /* цвет 0x00RRGGBB для этого дескриптора */
 #define TIOCSETPOS 2    /* позиция следующего write() */
 #define TIOCCLEAR 3     /* очистить экран */
-#define TIOCBACKSPACE 4 /* стереть последний символ */
+#define TIOCBACKSPACE 4 /* стереть arg символов перед курсором, 0 — один */
 #define TIOCSETCURSOR 5
 
 /* /dev/console: read() отдаёт размер текстовой сетки терминала (не экрана в пикселях) */

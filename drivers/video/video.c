@@ -40,10 +40,10 @@ void video_print_string(const char *str, uint32_t color)
         active->print_string(str, color);
 }
 
-void video_backspace(void)
+void video_backspace(uint32_t n)
 {
     if (active && active->backspace)
-        active->backspace();
+        active->backspace(n);
 }
 
 void video_update_cursor(uint32_t x, uint32_t y)

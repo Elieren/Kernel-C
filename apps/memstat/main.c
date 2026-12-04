@@ -12,6 +12,26 @@ static const char labels[FIELDS][18] = {
     "num_free:        ",
 };
 
+/* Вывод копится в буфере */
+static char out[512];
+static size_t used;
+
+static void flush(void)
+{
+    sys_write(1, out, used);
+    used = 0;
+}
+
+static void put(const char *s)
+{
+    for (; *s; s++)
+    {
+        if (used == sizeof(out))
+            flush();
+        out[used++] = *s;
+    }
+}
+
 /* Десятичная запись v, прижатая к правому краю buf[width]; возвращает начало */
 static char *format(size_t v, char *buf, int width)
 {
@@ -35,10 +55,13 @@ void _start(void)
     {
         for (int k = 0; k < width; k++)
             buf[k] = ' ';
+        buf[width] = '\0'; /* put() ждёт строку с нулём на конце */
         format(stats[i], buf, width);
-        sys_print(labels[i]);
-        sys_write(1, buf, width);
-        sys_putchar('\n');
+
+        put(labels[i]);
+        put(buf);
+        put("\n");
     }
+    flush();
     sys_exit(0);
 }

@@ -113,7 +113,7 @@ static long console_ioctl(vfs_file_t *f, uint32_t cmd, uintptr_t arg)
         video_clean_screen();
         break;
     case TIOCBACKSPACE:
-        video_backspace();
+        video_backspace((uint32_t)arg);
         break;
     case TIOCSETCURSOR:
         video_update_cursor((arg >> 16) & 0xFF, arg & 0xFF);

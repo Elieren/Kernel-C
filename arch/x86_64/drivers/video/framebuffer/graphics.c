@@ -429,33 +429,30 @@ static void gfx_clear_cells(void)
     gfx_draw_all_from_cells();
 }
 
-static void gfx_backspace(void)
+static void gfx_backspace(uint32_t n)
 {
     if (!g_cells || g_grid.cols == 0 || g_grid.rows == 0)
         return;
 
-    if (g_cx == 0)
+    for (n = n ? n : 1; n; n--)
     {
-        if (g_cy > 0)
+        if (g_cx == 0)
         {
+            if (g_cy == 0)
+                break; /* в самом начале - ничего стереть */
             g_cy--;
             g_cx = g_grid.cols - 1;
         }
         else
         {
-            /* в самом начале - ничего стереть */
-            return;
+            g_cx--;
         }
-    }
-    else
-    {
-        g_cx--;
-    }
 
-    /* очистить текущую позицию */
-    uint64_t idx = cell_index(g_cx, g_cy);
-    g_cells[idx].ch = 0;
-    g_cells[idx].color = 0;
+        /* очистить текущую позицию */
+        uint64_t idx = cell_index(g_cx, g_cy);
+        g_cells[idx].ch = 0;
+        g_cells[idx].color = 0;
+    }
 
     gfx_draw_all_from_cells();
 }

@@ -238,26 +238,29 @@ static void vga_print_string(const char *str, uint32_t color)
         vga_print_char(*p, color);
 }
 
-static void vga_backspace(void)
+static void vga_backspace(uint32_t n)
 {
-    if (x == 0)
+    for (n = n ? n : 1; n; n--)
     {
-        if (y > 0)
+        if (x == 0)
         {
-            y--;
-            x = VGA_WIDTH - 1;
+            if (y > 0)
+            {
+                y--;
+                x = VGA_WIDTH - 1;
+            }
         }
-    }
-    else
-    {
-        x--;
-    }
+        else
+        {
+            x--;
+        }
 
-    // Стереть символ на месте
-    unsigned int offset = (y * VGA_WIDTH + x) * 2;
-    uint8_t *vid = VGA_BUF;
-    vid[offset] = ' ';
-    vid[offset + 1] = make_color(BLACK, BLACK);
+        // Стереть символ на месте
+        unsigned int offset = (y * VGA_WIDTH + x) * 2;
+        uint8_t *vid = VGA_BUF;
+        vid[offset] = ' ';
+        vid[offset + 1] = make_color(BLACK, BLACK);
+    }
 
     vga_update_cursor(x, y);
 }
