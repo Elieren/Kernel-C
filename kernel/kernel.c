@@ -41,7 +41,8 @@ volatile bool graphics_mode = false;
 #if defined(__x86_64__) || defined(__i386__)
 extern void ps2_keyboard_register(void);
 extern void ps2_mouse_register(void);
-extern void pcs_sound_driver_init(void);
+extern void pcs_register(void);
+extern void ac97_register(void);
 extern void vga_register(void);
 extern void gfx_register(void);
 extern void uart16550_driver_init(void);
@@ -161,8 +162,9 @@ void kmain(uint64_t mb2_addr)
 
     pci_init();
 
-    pcs_sound_driver_init();
-    sound_init();
+    pcs_register();
+    ac97_register();
+    sound_init(); /* после pci_init(): AC'97 ищется на PCI */
 
     ps2_keyboard_register();
     ps2_mouse_register();

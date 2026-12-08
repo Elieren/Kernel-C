@@ -3,6 +3,7 @@
 #include <asm/pic.h>
 #include "clock/clock.h"
 #include "kernel/sched/multitask/multitask.h"
+#include "drivers/sound/sound.h"
 #include <asm/cpu.h>
 
 volatile uint16_t tick_time = 0;
@@ -181,6 +182,9 @@ void timer_tick(void)
     {
         screen_refresh_status = true;
     }
+
+    /* Длительности тонов и очереди звуковых устройств */
+    sound_tick();
 
     /* Отправляем EOI PIC перед возможным переключением контекста */
     pic_send_eoi(0);

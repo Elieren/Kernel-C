@@ -22,6 +22,8 @@ typedef struct vfs_file
     uint32_t color;  /* console */
     uint32_t xy;     /* console: позиция следующего write(), если has_xy */
     uint8_t has_xy;
+    uint32_t pcm_format; /* /dev/sound: формат PCM для write(), 0 — режим тонов */
+    uint32_t pcm_epoch;  /* /dev/sound: метка потока из sound_pcm_open() */
 } vfs_file_t;
 
 /* Операции backend'а, отсутствующая — NULL; path — путь внутри точки монтирования ("" — её корень).

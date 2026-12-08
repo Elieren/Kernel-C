@@ -1,6 +1,7 @@
 #include "panic.h"
 #include "drivers/video/video.h"
 #include "drivers/serial/serial.h"
+#include "drivers/sound/sound.h"
 #include "kernel/power/power.h"
 #include "kernel/sched/multitask/multitask.h"
 #include "kernel/time/timer.h"
@@ -362,6 +363,7 @@ void print_registers(const RegistersState *regs)
 
 static void halt_system()
 {
+    sound_panic_stop(); /* иначе тон звучал бы вечно */
     emergency_terminate_all();
     while (1)
     {
@@ -414,6 +416,11 @@ int panic(const char *error_msg, bool do_reboot, bool can_continue)
     /* ===== ОТКЛЮЧЕНИЕ ПРЕРЫВАНИЙ ДЛЯ БЕЗОПАСНОСТИ ===== */
     if (flags & 0x200)
         local_irq_disable();
+
+    /* Если система не продолжит работу, замолчать сразу, не дожидаясь дампа.
+     * Иначе звук не трогаем: после восстановления очередь доиграет сама. */
+    if (do_reboot || !can_continue)
+        sound_panic_stop();
 
     /* ===== ПОЛУЧЕНИЕ РЕГИСТРОВ ===== */
     RegistersState regs;

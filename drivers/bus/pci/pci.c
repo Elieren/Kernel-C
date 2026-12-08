@@ -276,3 +276,16 @@ pci_device_t *pci_get_device(int idx)
         return NULL;
     return &g_pci_devices[idx];
 }
+
+void pci_enable_device(const pci_device_t *dev, bool io, bool mem, bool bus_master)
+{
+    uint16_t cmd = pci_config_read16(dev->bus, dev->device, dev->function, 0x04);
+    if (io)
+        cmd |= (1u << 0);
+    if (mem)
+        cmd |= (1u << 1);
+    if (bus_master)
+        cmd |= (1u << 2);
+    /* Status (старшие 16 бит) — write-1-to-clear, пишем туда нули */
+    pci_config_write32(dev->bus, dev->device, dev->function, 0x04, (uint32_t)cmd);
+}

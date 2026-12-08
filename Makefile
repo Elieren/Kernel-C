@@ -45,7 +45,18 @@ MOUNT_DIR  := /mnt/fs_test
 # Переопределяется из командной строки: make run SMP_CPUS=8
 SMP_CPUS ?= 4
 
-QEMU_RUN := qemu-system-x86_64 -m 512M -smp $(SMP_CPUS) -drive file=$(IMG),format=raw,index=0,media=disk -serial stdio $(QEMU_OPTS)
+# Звук: AUDIO — аудиобэкенд QEMU с параметрами (pa, alsa, sdl, wav,path=out.wav),
+# пусто — без звука; AC97 — сколько карт AC'97 добавить к PC speaker.
+#   make run AUDIO=pa
+#   make run AUDIO=pa,server=unix:/mnt/wslg/PulseServer AC97=2     (WSL, две карты)
+AUDIO ?=
+AC97 ?= 1
+ifneq ($(AUDIO),)
+QEMU_AUDIO := -audiodev $(AUDIO),id=snd0 -machine pcspk-audiodev=snd0 \
+	$(foreach i,$(shell seq 1 $(AC97)),-device AC97,audiodev=snd0)
+endif
+
+QEMU_RUN := qemu-system-x86_64 -m 512M -smp $(SMP_CPUS) -drive file=$(IMG),format=raw,index=0,media=disk -serial stdio $(QEMU_AUDIO) $(QEMU_OPTS)
 
 # =============================================================================
 # Цели

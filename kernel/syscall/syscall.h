@@ -137,6 +137,39 @@ typedef struct
     uint16_t year;
 } rtc_time_t;
 
+#define SOUND_IOC_STOP 1 /* замолчать, очистить очередь, прервать PCM */
+#define SOUND_IOC_SET_PCM 2
+#define SOUND_IOC_SET_VOLUME 3 /* 0..100, нужен SOUND_CAP_VOLUME */
+
+#define SOUND_PCM_FORMAT(rate, channels) (((uint32_t)(channels) << 24) | (uint32_t)(rate))
+#define SOUND_PCM_RATE(format) ((format) & 0x00FFFFFFu)
+#define SOUND_PCM_CHANNELS(format) ((format) >> 24)
+
+#define SOUND_IDLE 0
+#define SOUND_PLAYING 1
+
+#define SOUND_CAP_PCM 1
+#define SOUND_CAP_VOLUME 2
+
+typedef struct
+{
+    uint32_t frequency;   /* Гц, 0 — пауза */
+    uint32_t duration_ms; /* 0 — до следующего тона или SOUND_IOC_STOP */
+} sound_tone_t;
+
+typedef struct
+{
+    uint32_t state;
+    uint32_t frequency; /* 0 — тон не звучит */
+    uint32_t queued;
+    uint32_t free;
+    uint32_t min_frequency, max_frequency;
+    uint32_t caps;
+    uint32_t pcm_pending;   /* кадров не сыграно */
+    uint32_t pcm_underruns; /* поток не успел за звуком */
+    uint32_t volume;
+} sound_status_t;
+
 /* Только для ядра: запустить программу по командной строке; pid или 0, если не удалось */
 uint64_t load_and_run_program(const char *cmdline);
 

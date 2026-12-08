@@ -1,13 +1,21 @@
-/* Символьные устройства в /dev. Каждое — просто свой набор vfs_ops. */
+/* Символьные устройства в /dev. Каждое — просто свой набор vfs_ops.
+ * /dev/sound/ заполняется по найденным звуковым устройствам. */
 #include "fs/vfs/vfs.h"
 #include "drivers/input/keyboard/keyboard.h"
 #include "drivers/input/mouse/mouse.h"
+#include "drivers/sound/sound.h"
+#include "kernel/sched/multitask/multitask.h"
 #include <asm/cpu.h>
 #include "drivers/video/video.h"
 #include "kernel/time/clock/clock.h"
 #include "lib/string/string.h"
 
 #define CONSOLE_CHUNK 512
+#define SOUND_DIR "sound"
+
+/* какой каталог открыт: vfs_file_t.node */
+#define DIR_ROOT 0
+#define DIR_SOUND 1
 
 extern volatile uint32_t seconds;
 
@@ -166,6 +174,86 @@ static long rtc_ioctl(vfs_file_t *f, uint32_t cmd, uintptr_t arg)
     return cmd == RTC_GET_UPTIME ? (long)seconds : VFS_ERR_NOSYS;
 }
 
+/* /dev/sound/<устройство>; номер устройства лежит в f->node */
+static long sound_dev_read(vfs_file_t *f, void *buf, size_t size)
+{
+    sound_status_t st;
+    sound_get_status(f->node, &st);
+    return read_struct(buf, size, &st, sizeof(st));
+}
+
+static long sound_dev_write_pcm(vfs_file_t *f, const void *buf, size_t size)
+{
+    if (size % (SOUND_PCM_CHANNELS(f->pcm_format) * sizeof(int16_t)))
+        return VFS_ERR_INVAL;
+    if (!size)
+        return 0;
+
+    long n = sound_pcm_write(f->node, f->pcm_format, f->pcm_epoch,
+                             get_current_task()->pid, buf, size);
+    if (n == SOUND_ERR_STOPPED)
+        return VFS_ERR_IO;
+    if (n < 0)
+        return VFS_ERR_INVAL;
+    return n ? n : VFS_ERR_BUSY;
+}
+
+static long sound_dev_write(vfs_file_t *f, const void *buf, size_t size)
+{
+    if (f->pcm_format)
+        return sound_dev_write_pcm(f, buf, size);
+
+    if (size % sizeof(sound_tone_t))
+        return VFS_ERR_INVAL;
+    if (!size)
+        return 0;
+
+    long n = sound_write(f->node, buf, size / sizeof(sound_tone_t));
+    if (n < 0)
+        return VFS_ERR_INVAL;
+    return n ? n * (long)sizeof(sound_tone_t) : VFS_ERR_BUSY;
+}
+
+static long sound_dev_ioctl(vfs_file_t *f, uint32_t cmd, uintptr_t arg)
+{
+    sound_status_t st;
+    sound_get_status(f->node, &st);
+
+    switch (cmd)
+    {
+    case SOUND_IOC_STOP:
+        sound_stop(f->node);
+        return VFS_OK;
+
+    case SOUND_IOC_SET_PCM:
+        if (!arg)
+        {
+            f->pcm_format = 0;
+            return VFS_OK;
+        }
+        if (!(st.caps & SOUND_CAP_PCM))
+            return VFS_ERR_NOSYS;
+        if (arg > UINT32_MAX || sound_pcm_open(f->node, (uint32_t)arg, &f->pcm_epoch) != 0)
+            return VFS_ERR_INVAL;
+        f->pcm_format = (uint32_t)arg;
+        return VFS_OK;
+
+    case SOUND_IOC_SET_VOLUME:
+        if (!(st.caps & SOUND_CAP_VOLUME))
+            return VFS_ERR_NOSYS;
+        return (arg <= 100 && sound_set_volume(f->node, (uint32_t)arg)) ? VFS_OK : VFS_ERR_INVAL;
+
+    default:
+        return VFS_ERR_NOSYS;
+    }
+}
+
+static const vfs_ops_t sound_dev_ops = {
+    .read = sound_dev_read,
+    .write = sound_dev_write,
+    .ioctl = sound_dev_ioctl,
+};
+
 static const struct
 {
     const char *name;
@@ -189,22 +277,50 @@ static int find_device(const char *name)
     return VFS_ERR_NOENT;
 }
 
+/* "sound/pcs" -> номер звукового устройства или -1 */
+static int find_sound(const char *path)
+{
+    size_t len = sizeof(SOUND_DIR) - 1;
+    if (strncmp(path, SOUND_DIR, len) || path[len] != '/')
+        return -1;
+    return sound_find(path + len + 1);
+}
+
+/* DIR_*, если path — один из каталогов devfs, иначе -1 */
+static int find_dir(const char *path)
+{
+    if (!path[0])
+        return DIR_ROOT;
+    return strcmp(path, SOUND_DIR) ? -1 : DIR_SOUND;
+}
+
 /* Сам /dev. Открытие устройства подменяет f->ops на операции устройства. */
 static int devfs_open(vfs_file_t *f, const char *path, int flags)
 {
     int writing = (flags & O_ACCMODE) != O_RDONLY;
 
-    if (!path[0])
+    int dir = find_dir(path);
+    if (dir >= 0)
     {
         f->is_dir = 1;
+        f->node = dir;
         return writing ? VFS_ERR_ISDIR : VFS_OK;
     }
 
-    int i = find_device(path);
-    if (i < 0)
-        return i;
+    int snd = find_sound(path);
+    int i = snd < 0 ? find_device(path) : -1;
+    if (snd < 0 && i < 0)
+        return VFS_ERR_NOENT;
     if (flags & O_DIRECTORY)
         return VFS_ERR_NOTDIR;
+
+    if (snd >= 0)
+    {
+        f->ops = &sound_dev_ops;
+        f->node = snd;
+        return VFS_OK;
+    }
+
     if (writing && !devices[i].ops.write)
         return VFS_ERR_ACCES;
 
@@ -215,18 +331,33 @@ static int devfs_open(vfs_file_t *f, const char *path, int flags)
 
 static int devfs_readdir(vfs_file_t *f, vfs_dirent_t *out)
 {
-    if (f->offset >= DEVICE_COUNT)
+    if (f->node == DIR_SOUND)
+    {
+        const char *name = sound_name(f->offset);
+        if (!name)
+            return 0;
+        strncpy(out->name, name, sizeof(out->name) - 1);
+        f->offset++;
+        return 1;
+    }
+
+    /* корень: устройства из таблицы, за ними каталог sound */
+    if (f->offset > DEVICE_COUNT)
         return 0;
-    strncpy(out->name, devices[f->offset++].name, sizeof(out->name) - 1);
+
+    out->is_dir = f->offset == DEVICE_COUNT;
+    strncpy(out->name, out->is_dir ? SOUND_DIR : devices[f->offset].name, sizeof(out->name) - 1);
+    f->offset++;
     return 1;
 }
 
 static int devfs_stat(const char *path, vfs_stat_t *out)
 {
-    if (path[0] && find_device(path) < 0)
+    int is_dir = find_dir(path) >= 0;
+    if (!is_dir && find_sound(path) < 0 && find_device(path) < 0)
         return VFS_ERR_NOENT;
     out->size = 0;
-    out->type = path[0] ? VFS_TYPE_CHAR : VFS_TYPE_DIR;
+    out->type = is_dir ? VFS_TYPE_DIR : VFS_TYPE_CHAR;
     return VFS_OK;
 }
 

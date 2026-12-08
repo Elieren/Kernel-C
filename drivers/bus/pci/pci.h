@@ -2,6 +2,7 @@
 #define PCI_H
 
 #include <stdint.h>
+#include <stdbool.h>
 
 #define PCI_MAX_DEVICES 256
 
@@ -26,5 +27,7 @@ typedef struct
 void pci_init(void);
 int pci_get_device_count(void);
 pci_device_t *pci_get_device(int idx);
+
+void pci_enable_device(const pci_device_t *dev, bool io, bool mem, bool bus_master);
 
 #endif /* PCI_H */

@@ -104,6 +104,10 @@ The goal is not to create a fully functional OS, but to understand how its key m
 
 * [X] VFS, "everything is a file": `open/read/write/lseek/ioctl/readdir/stat/mkdir/unlink` over paths; FAT16 is mounted at `/`, devices (`console`, `keyboard`, `mouse`, `null`, `zero`, `rtc`) at `/dev`; the syscall ABI is `kernel/syscall/syscall.h`.
 
+* [x] Multiple sound drivers and devices at once: every detected device is a file in `/dev/sound` (PC speaker: `pcs`; AC'97 cards: `ac97_0`, `ac97_1`, ...).
+
+* [x] Sound devices as files: `write()` plays tones (`sound_tone_t`), after `ioctl(SOUND_IOC_SET_PCM)` it takes non-blocking s16le PCM; `read()` returns the status, `ioctl` stops sound and sets volume. The `play` command plays WAV files and tones (`play song.wav`, `play /dev/sound/ac97_0 440 500`); the ABI is in `kernel/syscall/syscall.h`.
+
 ## Iist of available commands:
 To view the list of available commands, use the "help" command.
 

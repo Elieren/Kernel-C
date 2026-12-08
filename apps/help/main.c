@@ -14,6 +14,7 @@ void _start(void)
               "rm       - removes a file or directory\n"
               "cat      - displays the contents of a file\n"
               "echo     - prints text or writes it to a file (> or >>)\n"
-              "devs     - lists character devices in /dev\n");
+              "devs     - lists character devices in /dev\n"
+              "play     - plays WAV files and tones through /dev/sound/*\n");
     sys_exit(0);
 }
