@@ -1,6 +1,7 @@
 #include "spinlock.h"
 #include <asm/cpu.h>
 #include <asm/smp.h>
+#include <asm/tlb.h>
 
 /* Глобальный lock для fb - atomic_flag (специальный тип) */
 static atomic_flag g_fb_lock = ATOMIC_FLAG_INIT;
@@ -12,6 +13,7 @@ void fb_lock_acquire(void)
        Для высокопроизводительных spinlock лучше использовать atomic_bool. */
     while (atomic_flag_test_and_set_explicit(&g_fb_lock, memory_order_acquire))
     {
+        tlb_service_pending();
         /* memory clobber для предотвращения переупорядочивания */
         cpu_relax();
     }
@@ -32,6 +34,8 @@ void spin_lock(spinlock_t *l)
         /* Спиним на простом чтении (не инвалидирует cache line других ядер) */
         while (atomic_load_explicit(&l->flag, memory_order_relaxed))
         {
+            /* держатель лока может ждать нашего ack при IF=0 */
+            tlb_service_pending();
             cpu_relax();
         }
         /* Lock освободился, повторяем попытку захвата в outer loop */

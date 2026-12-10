@@ -4,6 +4,7 @@
 #include <asm/smp.h>
 #include <asm/acpi.h>
 #include <asm/lapic.h>
+#include <asm/tlb.h>
 #include <asm/tss.h>
 #include <asm/idt.h>
 #include <asm/cpu.h>
@@ -119,6 +120,7 @@ void smp_ipi_halt_handler(void)
     lapic_timer_stop();
     /* уходим с CR3 задачи: паникующее ядро освободит её таблицы страниц */
     paging_switch(NULL);
+    tlb_cpu_offline();
     __atomic_add_fetch(&g_halted_cpus, 1, __ATOMIC_SEQ_CST);
     for (;;)
         __asm__ volatile("cli; hlt");
@@ -129,6 +131,9 @@ bool smp_halt_others(uint32_t timeout_ms)
     uint32_t others = smp_cpu_count() - 1;
     if (others == 0)
         return true;
+
+    /* паникующее ядро с IF=0 на shootdown не ответит */
+    tlb_cpu_offline();
 
     /* повторный вызов (рекурсивная паника) IPI не шлёт */
     if (__atomic_load_n(&g_halted_cpus, __ATOMIC_SEQ_CST) < others)
@@ -195,6 +200,8 @@ void ap_main(uint32_t cpu_index)
     online_set(cpu_index);
     __atomic_add_fetch(&g_cpu_started, 1, __ATOMIC_SEQ_CST);
     __atomic_add_fetch(&g_cpu_count, 1, __ATOMIC_SEQ_CST);
+    /* после g_cpu_count++: tlb_flush_range() обходит ядра 0..count-1 */
+    tlb_cpu_online();
 
     /* Переходим на стек idle-задачи: первое прерывание сохранит кадр на текущем
      * стеке, и он должен совпадать с kstack idle-задачи и rsp0 в TSS. */
@@ -333,6 +340,7 @@ uint32_t smp_init(void)
     g_online_bits[0] = 1;
     g_cpu_count = 1;
     g_cpu_started = 0;
+    tlb_cpu_online();
 
     smp_idle_task(0);
 

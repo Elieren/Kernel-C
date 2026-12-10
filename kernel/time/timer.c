@@ -5,6 +5,7 @@
 #include "kernel/sched/multitask/multitask.h"
 #include "drivers/sound/sound.h"
 #include <asm/cpu.h>
+#include <asm/tlb.h>
 
 volatile uint16_t tick_time = 0;
 volatile uint32_t seconds = 0;
@@ -84,6 +85,7 @@ void wait(uint32_t delay_seconds)
         }
 
         /* Небольшая пауза в цикле, чтобы не нагружать процессор на 100% */
+        tlb_service_pending();
         cpu_relax();
     }
 }
@@ -162,6 +164,7 @@ void mwait(uint32_t delay_milliseconds)
         }
 
         /* Небольшая пауза в цикле */
+        tlb_service_pending();
         cpu_relax();
     }
 }

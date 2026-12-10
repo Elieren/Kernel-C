@@ -108,6 +108,8 @@ The goal is not to create a fully functional OS, but to understand how its key m
 
 * [x] Sound devices as files: `write()` plays tones (`sound_tone_t`), after `ioctl(SOUND_IOC_SET_PCM)` it takes non-blocking s16le PCM; `read()` returns the status, `ioctl` stops sound and sets volume. The `play` command plays WAV files and tones (`play song.wav`, `play /dev/sound/ac97_0 440 500`); the ABI is in `kernel/syscall/syscall.h`.
 
+* [x] TLB shootdown: page-table changes are flushed on every core that has that address space loaded, via IPI `0x41` with acknowledgement; cores spinning with interrupts disabled service requests by polling.
+
 ## Iist of available commands:
 To view the list of available commands, use the "help" command.
 

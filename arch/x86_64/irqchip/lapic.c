@@ -70,6 +70,8 @@ static inline void lapic_icr_write(uint32_t dest_apic_id, uint32_t low)
 {
     if (g_x2apic)
     {
+        /* запись ICR в x2APIC не сериализует */
+        __asm__ volatile("mfence" ::: "memory");
         wrmsr_raw(X2APIC_MSR_ICR, ((uint64_t)dest_apic_id << 32) | low);
         return;
     }

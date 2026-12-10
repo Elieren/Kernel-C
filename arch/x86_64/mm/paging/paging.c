@@ -4,6 +4,7 @@
 #include <stdbool.h>
 #include <string.h>
 #include <asm/cpu.h>
+#include <asm/tlb.h>
 
 /* ─── Размерные константы ───────────────────────────────────────── */
 #define PAGE_SIZE 4096ULL
@@ -40,11 +41,6 @@ static inline uint64_t read_cr3(void)
 static inline void write_cr3(uint64_t v)
 {
     __asm__ volatile("mov %0, %%cr3" ::"r"(v) : "memory");
-}
-
-static inline void invlpg(uint64_t va)
-{
-    __asm__ volatile("invlpg (%0)" ::"r"(va) : "memory");
 }
 
 /* ─── Глобальное состояние ──────────────────────────────────────── */
@@ -208,10 +204,9 @@ void paging_init(uint64_t total_phys_mem)
 
 void paging_switch(uint64_t *pml4)
 {
-    /* Запись CR3 сбрасывает TLB целиком. В SMP это необходимо: invlpg действует
-     * только на своём ядре, и без сброса другое ядро может исполнять код
-     * по устаревшей записи (например, с NX). */
+    /* запись CR3 сбрасывает TLB: ядрам без этих таблиц shootdown не нужен */
     uint64_t target = pml4 ? (uint64_t)(uintptr_t)pml4 : kernel_cr3;
+    tlb_set_active_root(target);
     write_cr3(target);
 }
 
@@ -325,7 +320,11 @@ static int map_user_region(uint64_t *pml4, void *addr, size_t size, int nx)
 
         uint64_t *pt = get_or_create_pt_for_user(pml4, page);
         if (!pt)
+        {
+            /* уже изменённые страницы тоже надо сбросить */
+            tlb_flush_range((uint64_t)(uintptr_t)pml4, start, page - start + PAGE_SIZE);
             return 0;
+        }
 
         uint64_t *pte = &pt[PT_IDX(page)];
 
@@ -334,9 +333,9 @@ static int map_user_region(uint64_t *pml4, void *addr, size_t size, int nx)
             *pte |= nx_mask();
         else
             *pte &= ~PTE_NX;
-        invlpg(page);
     }
 
+    tlb_flush_range((uint64_t)(uintptr_t)pml4, start, end - start);
     return 1;
 }
 
@@ -353,6 +352,8 @@ int paging_protect_user_image(uint64_t *pml4, void *image, size_t size,
     if (end <= start || end > phys_mem_total)
         return 0;
 
+    int ok = 1;
+
     for (uint64_t page = start; page < end; page += PAGE_SIZE)
     {
         int covered = 0, w = 0, x = 0;
@@ -364,7 +365,10 @@ int paging_protect_user_image(uint64_t *pml4, void *image, size_t size,
             uint64_t rs = base + regions[i].offset;
             uint64_t re = rs + regions[i].size;
             if (re < rs)
-                return 0;
+            {
+                ok = 0;
+                break;
+            }
             if (rs < page + PAGE_SIZE && re > page)
             {
                 covered = 1;
@@ -378,12 +382,18 @@ int paging_protect_user_image(uint64_t *pml4, void *image, size_t size,
         if (!covered)
             w = 1; /* вне регионов — данные */
 
-        if (w && x)
-            return 0;
+        if (!ok || (w && x))
+        {
+            ok = 0;
+            break;
+        }
 
         uint64_t *pt = get_or_create_pt_for_user(pml4, page);
         if (!pt)
-            return 0;
+        {
+            ok = 0;
+            break;
+        }
 
         uint64_t *pte = &pt[PT_IDX(page)];
         uint64_t v = (*pte & ~(PTE_W | PTE_NX)) | PTE_P | PTE_U;
@@ -392,10 +402,11 @@ int paging_protect_user_image(uint64_t *pml4, void *image, size_t size,
         if (!x)
             v |= nx_mask();
         *pte = v;
-        invlpg(page);
     }
 
-    return 1;
+    /* и при ошибке: часть страниц уже изменена */
+    tlb_flush_range((uint64_t)(uintptr_t)pml4, start, end - start);
+    return ok;
 }
 
 int paging_map_user_region(uint64_t *pml4, void *addr, size_t size)
@@ -437,8 +448,9 @@ void paging_unmap_user_region(uint64_t *pml4, void *addr, size_t size)
 
         uint64_t *pt = (uint64_t *)(pde_v & PTE_ADDR);
         pt[PT_IDX(page)] &= ~PTE_U;
-        invlpg(page);
     }
+
+    tlb_flush_range((uint64_t)(uintptr_t)pml4, start, end - start);
 }
 
 void paging_destroy_user_task(uint64_t *pml4)

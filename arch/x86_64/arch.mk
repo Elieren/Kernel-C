@@ -38,7 +38,8 @@ ARCH_C_SRCS := \
 	arch/x86_64/kernel/panic/panic.c \
 	arch/x86_64/kernel/time/timer.c \
 	arch/x86_64/kernel/time/rtc.c \
-	arch/x86_64/mm/paging/paging.c
+	arch/x86_64/mm/paging/paging.c \
+	arch/x86_64/mm/tlb/tlb.c
 
 # Добавление в общие списки
 SRCS_ASM += $(ARCH_ASM_SRCS)
