@@ -127,10 +127,13 @@ long_mode_entry:
     mov ss, ax
 
     ; --- FPU/SSE: CR0.EM=0, CR0.TS=0, CR0.MP=1; CR4.OSFXSR=1, CR4.OSXMMEXCPT=1 ---
+    ; --- CR0.NE=1: ошибки x87 как #MF, а не через IRQ13 ---
     ; --- CR0.WP=1: ring-0 тоже подчиняется запрету записи в страницы (W^X) ---
+    ; --- CR0.AM=1: #AC в ring 3 при RFLAGS.AC ---
+    ; --- CR0.CD=0, CR0.NW=0: кэш включён ---
     mov rax, cr0
-    and rax, ~((1 << 2) | (1 << 3))
-    or  rax, (1 << 1) | (1 << 16)
+    and rax, ~((1 << 2) | (1 << 3) | (1 << 29) | (1 << 30))
+    or  rax, (1 << 1) | (1 << 5) | (1 << 16) | (1 << 18)
     mov cr0, rax
     mov rax, cr4
     or  rax, (1 << 9) | (1 << 10)
