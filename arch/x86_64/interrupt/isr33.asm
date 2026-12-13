@@ -1,10 +1,12 @@
 ; isr33.asm — 64-bit версия для клавиатурного прерывания
 [BITS 64]
+%include "arch/x86_64/interrupt/swapgs.inc"
 
 global isr33
 extern ps2_keyboard_handler
 
 isr33:
+    SWAPGS_IF_USER 8
     ; сохраняем регистры
     push rax
     push rbx
@@ -42,6 +44,7 @@ isr33:
     pop rbx
     pop rax
 
+    SWAPGS_IF_USER 8
     iretq
 
 section .note.GNU-stack

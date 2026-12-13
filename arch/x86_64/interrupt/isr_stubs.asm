@@ -1,7 +1,11 @@
 ; isr_stubs.asm — точки входа CPU-исключений 0..31, кадр = exception_frame_t
 [BITS 64]
 
+%include "arch/x86_64/interrupt/swapgs.inc"
+
 extern exception_dispatch
+extern g_percpu_gs_lo
+extern g_percpu_gs_hi
 
 ; без кода ошибки: кладём 0
 %macro ISR_NOERR 1
@@ -75,12 +79,17 @@ isr_exception_common:
     push r14
     push r15
 
+    ; r12 = 1, если сделан swapgs
+    PARANOID_SWAPGS_ENTRY r12
+
     ; выравниваем стек под ABI, rbx хранит исходный RSP
     mov  rdi, rsp
     mov  rbx, rsp
     and  rsp, -16
     call exception_dispatch
     mov  rsp, rbx
+
+    PARANOID_SWAPGS_EXIT r12
 
     pop r15
     pop r14

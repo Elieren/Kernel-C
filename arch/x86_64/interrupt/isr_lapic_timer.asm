@@ -5,12 +5,14 @@
 ; Глобальные счётчики времени (tick_time/seconds) ведёт только BSP по PIT,
 ; поэтому timer_tick здесь не вызывается.
 [BITS 64]
+%include "arch/x86_64/interrupt/swapgs.inc"
 
 global isr_lapic_timer
 extern schedule_from_isr
 extern lapic_eoi
 
 isr_lapic_timer:
+    SWAPGS_IF_USER 8
     push rax
     push rcx
     push rdx
@@ -58,6 +60,8 @@ isr_lapic_timer:
     pop rcx
     pop rax
 
+    ; CS нового кадра: после переключения задач кольцо может быть другим
+    SWAPGS_IF_USER 8
     iretq
 
 section .note.GNU-stack

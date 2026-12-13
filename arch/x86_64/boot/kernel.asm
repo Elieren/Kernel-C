@@ -181,6 +181,7 @@ reload_cs_kernel:
     mov es, ax
     mov ss, ax
     mov fs, ax
+    ; обнуляет IA32_GS_BASE: только до set_gs_base()
     mov gs, ax
     ret
 

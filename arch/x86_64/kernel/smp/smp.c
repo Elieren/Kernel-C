@@ -19,6 +19,7 @@
 #include "mm/malloc/malloc.h"
 
 #define IA32_GS_BASE 0xC0000101
+#define IA32_KERNEL_GS_BASE 0xC0000102
 #define TRAMP_BASE 0x8000
 #define AP_STACK_SIZE (16 * 1024)
 #define APIC_ID_XAPIC_MAX 254 /* 0xFF в xAPIC — broadcast, адресовать нельзя */
@@ -75,8 +76,14 @@ static inline void wrmsr_u(uint32_t msr, uint64_t v)
     __asm__ volatile("wrmsr" ::"a"(lo), "d"(hi), "c"(msr));
 }
 
+/* границы g_cpu_local[] для paranoid-входа */
+const uintptr_t g_percpu_gs_lo = (uintptr_t)&g_cpu_local[0];
+const uintptr_t g_percpu_gs_hi = (uintptr_t)&g_cpu_local[SMP_MAX_CPUS];
+
+/* GS ядра; IA32_KERNEL_GS_BASE = 0 — база GS пользователя */
 static inline void set_gs_base(void *p)
 {
+    wrmsr_u(IA32_KERNEL_GS_BASE, 0);
     wrmsr_u(IA32_GS_BASE, (uint64_t)(uintptr_t)p);
 }
 

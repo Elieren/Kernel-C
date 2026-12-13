@@ -1,12 +1,14 @@
 ; isr_ipi.asm — обработчики IPI.
 ; Тик планировщика на AP идёт от собственного таймера LAPIC
 [BITS 64]
+%include "arch/x86_64/interrupt/swapgs.inc"
 
 ; IPI: остановить ядро (паника). Не возвращается, EOI не шлём.
 extern smp_ipi_halt_handler
 global isr_ipi_halt
 isr_ipi_halt:
     cli
+    SWAPGS_IF_USER 8
     and rsp, -16
     call smp_ipi_halt_handler
 .dead:
@@ -18,6 +20,7 @@ isr_ipi_halt:
 extern tlb_ipi_handler
 global isr_ipi_tlb
 isr_ipi_tlb:
+    SWAPGS_IF_USER 8
     push rax
     push rcx
     push rdx
@@ -40,6 +43,7 @@ isr_ipi_tlb:
     pop rcx
     pop rax
     
+    SWAPGS_IF_USER 8
     iretq
 
 section .note.GNU-stack

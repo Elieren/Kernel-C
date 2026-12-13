@@ -2,6 +2,7 @@
 *.asm.o
 *.c.o
 *.c.d
+*.d
 apps/test/
 apps/memtest/
 fs_test.img

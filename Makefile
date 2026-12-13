@@ -24,7 +24,7 @@ C_OBJS   :=  $(patsubst %.c,$(BUILD_DIR)/%.c.o,$(SRCS_C))
 OBJECTS  :=  $(ASM_OBJS) $(C_OBJS)
 
 # Файлы зависимостей
-DEPS := $(C_OBJS:.o=.d)
+DEPS := $(C_OBJS:.o=.d) $(ASM_OBJS:.o=.d)
 
 # Подключение правил сборки
 include rules.mk

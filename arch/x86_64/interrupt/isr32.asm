@@ -2,12 +2,14 @@
 ; Тик PIT приходит только на BSP: он ведёт время и планирует свою задачу.
 ; У каждого AP свой таймер LAPIC (isr_lapic_timer.asm), рассылки IPI нет.
 [BITS 64]
+%include "arch/x86_64/interrupt/swapgs.inc"
 
 global isr32
 extern timer_tick
 extern schedule_from_isr
 
 isr32:
+    SWAPGS_IF_USER 8
     ; --- Сохраняем регистры в порядке: rax, rcx, rdx, rbx, rbp, rsi, rdi, r8..r15 ---
     push rax
     push rcx
@@ -60,6 +62,8 @@ isr32:
     pop rax
 
     ; Возврат в точку назначения (iretq): если CS/SS в стеке имеют DPL=3, произойдёт переход в user mode
+    ; CS нового кадра: после переключения задач кольцо может быть другим
+    SWAPGS_IF_USER 8
     iretq
 
 section .note.GNU-stack

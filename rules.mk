@@ -6,7 +6,8 @@
 $(BUILD_DIR)/%.asm.o: %.asm
 	@mkdir -p  $(dir $@)
 	@echo "AS   $<"
-	 $(AS) $(ASMFLAGS)  $< -o $@
+	 $(AS) $(ASMFLAGS) -I. -M -MF $(@:.o=.d) -MT $@ -MP $<
+	 $(AS) $(ASMFLAGS) -I. $< -o $@
 
 # Правило для компиляции C файлов
 $(BUILD_DIR)/%.c.o: %.c

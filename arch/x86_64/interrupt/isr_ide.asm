@@ -1,10 +1,12 @@
 ; isr_ide.asm — 64-bit версия для прерывания IDE (IRQ14)
 [BITS 64]
+%include "arch/x86_64/interrupt/swapgs.inc"
 
 global isr_ide
 extern ide_irq_handler
 
 isr_ide:
+    SWAPGS_IF_USER 8
     ; сохраняем регистры
     push rax
     push rbx
@@ -42,6 +44,7 @@ isr_ide:
     pop rbx
     pop rax
 
+    SWAPGS_IF_USER 8
     iretq
 
 section .note.GNU-stack

@@ -1,10 +1,12 @@
 ; isr44.asm — 64-bit версия для прерывания мыши PS/2 (IRQ12)
 [BITS 64]
+%include "arch/x86_64/interrupt/swapgs.inc"
 
 global isr44
 extern ps2_mouse_handler
 
 isr44:
+    SWAPGS_IF_USER 8
     ; сохраняем регистры
     push rax
     push rbx
@@ -42,6 +44,7 @@ isr44:
     pop rbx
     pop rax
 
+    SWAPGS_IF_USER 8
     iretq
 
 section .note.GNU-stack
