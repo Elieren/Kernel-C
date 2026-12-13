@@ -23,4 +23,7 @@ uint32_t timer_ticks_to_ms(uint32_t ticks);
 /* Инициализация аппаратного таймера */
 void timer_init(uint32_t frequency);
 
+/* Задержка опросом PIT, без тиков и прерываний (panic) */
+void timer_poll_delay_ms(uint32_t ms);
+
 #endif

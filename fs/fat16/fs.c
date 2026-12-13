@@ -8,6 +8,8 @@
 #include "lib/sync/spinlock/spinlock.h"
 #include "kernel/time/clock/clock.h"
 #include "kernel/sched/multitask/multitask.h"
+#include "kernel/panic/panic.h"
+#include <asm/cpu.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stddef.h>
@@ -2110,6 +2112,23 @@ void fs_release(int pid)
 /* SMP-обёртки: берут g_fs_lock и вызывают __-версии */
 int fs_sync(void)
 {
+    /* из panic() g_fs_lock может держать прерванный код: ждём ограниченно, без лока не пишем */
+    if (is_panic)
+    {
+        unsigned long fl;
+        for (uint32_t spins = 0; spins < 10000000u; spins++)
+        {
+            if (spin_trylock_irqsave(&g_fs_lock, &fl))
+            {
+                int r = __fs_sync();
+                spin_unlock_irqrestore(&g_fs_lock, fl);
+                return r;
+            }
+            cpu_relax();
+        }
+        return FS_ERR_BUSY;
+    }
+
     FS_LOCK();
     int __r = __fs_sync();
     FS_UNLOCK();

@@ -2,6 +2,8 @@
 #include <asm/lapic.h>
 #include <asm/io.h>
 #include <asm/cpu.h>
+#include <asm/acpi.h>
+#include <asm/smp.h>
 
 #define LAPIC_BASE_MSR 0x1B
 #define LAPIC_BASE_EN (1ULL << 11)   /* глобальное разрешение APIC   */
@@ -100,7 +102,8 @@ static inline void wrmsr_apic_base(uint64_t v)
 #define PIT_PORT_CMD 0x43
 #define PIT_PORT_CTRL 0x61
 
-static void pit_delay_ticks(uint16_t ticks)
+/* false — PIT не ответил */
+static bool pit_delay_ticks(uint16_t ticks)
 {
     uint8_t saved = io_read8(PIT_PORT_CTRL);
 
@@ -111,21 +114,27 @@ static void pit_delay_ticks(uint16_t ticks)
     io_write8(PIT_PORT_CTRL, (uint8_t)((saved & ~0x02u) | 0x01u));
 
     /* лимит на случай, если PIT недоступен */
+    bool done = false;
     for (uint32_t spin = 0; spin < 50000000u; spin++)
     {
         if (io_read8(PIT_PORT_CTRL) & 0x20)
+        {
+            done = true;
             break;
+        }
         cpu_relax();
     }
 
     io_write8(PIT_PORT_CTRL, saved);
+    return done;
 }
 
 void lapic_delay_ms(uint32_t ms)
 {
     /* 1 мс = 1193 тика */
     for (uint32_t i = 0; i < ms; i++)
-        pit_delay_ticks((uint16_t)(PIT_HZ / 1000u));
+        if (!pit_delay_ticks((uint16_t)(PIT_HZ / 1000u)))
+            return; /* PIT недоступен */
 }
 
 /* Тактов таймера LAPIC (при делителе 16) за 1 мс; 0 — не откалибровано.
@@ -190,6 +199,65 @@ void lapic_timer_stop(void)
     lapic_write(LAPIC_REG_TIMER_INIT, 0);
 }
 
+#define LAPIC_LVT_DM_NMI (4u << 8)
+#define LAPIC_LVT_ACTIVE_LOW (1u << 13)
+
+/* NMI всегда edge: из флагов MADT берём только полярность (11b = active low) */
+static uint32_t lapic_lvt_nmi(uint16_t mps_flags)
+{
+    uint32_t v = LAPIC_LVT_DM_NMI;
+    if ((mps_flags & 0x3) == 0x3)
+        v |= LAPIC_LVT_ACTIVE_LOW;
+    return v;
+}
+
+/* Внешний NMI (SERR#/IOCHK#) только на BSP: LINT из MADT, без него LINT1.
+ * На AP вход замаскирован, иначе все ядра гонялись бы за порт 0x61. */
+static void lapic_setup_nmi(bool keep_pic)
+{
+    const acpi_info_t *a = acpi_get_info();
+
+    if (smp_cpu_index() != 0)
+        return;
+
+    if (!a || a->lapic_nmi_count == 0)
+    {
+        lapic_write(LAPIC_REG_LVT_LINT1, LAPIC_LVT_DM_NMI);
+        return;
+    }
+
+    /* ACPI Processor UID текущего ядра */
+    uint32_t me = lapic_id();
+    bool uid_known = false;
+    uint32_t uid = 0;
+    for (uint32_t i = 0; i < a->cpu_count; i++)
+    {
+        if (a->cpus[i].apic_id == me)
+        {
+            uid = a->cpus[i].processor_id;
+            uid_known = true;
+            break;
+        }
+    }
+
+    for (uint32_t i = 0; i < a->lapic_nmi_count; i++)
+    {
+        const acpi_lapic_nmi_t *n = &a->lapic_nmis[i];
+
+        if (n->processor_uid != ACPI_NMI_ALL_CPUS &&
+            (!uid_known || n->processor_uid != uid))
+            continue;
+        if (n->lint > 1)
+            continue;
+        /* LINT0 занят ExtINT от 8259 — его не перенастраиваем */
+        if (n->lint == 0 && keep_pic)
+            continue;
+
+        lapic_write(n->lint ? LAPIC_REG_LVT_LINT1 : LAPIC_REG_LVT_LINT0,
+                    lapic_lvt_nmi(n->flags));
+    }
+}
+
 static bool lapic_init_impl(uint64_t base, bool keep_pic)
 {
     /* база из MSR точнее, чем из MADT */
@@ -229,6 +297,9 @@ static bool lapic_init_impl(uint64_t base, bool keep_pic)
         lapic_write(LAPIC_REG_LVT_LINT0, 0x700 | 0x07); /* ExtINT, unmasked */
     else
         lapic_write(LAPIC_REG_LVT_LINT0, 1u << 16);
+
+    /* внешний NMI (обычно LINT1) */
+    lapic_setup_nmi(keep_pic);
 
     lapic_write(LAPIC_REG_ESR, 0);
     lapic_write(LAPIC_REG_ESR, 0);

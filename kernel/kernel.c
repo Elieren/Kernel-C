@@ -28,6 +28,7 @@
 #include <asm/smp.h>
 #include <asm/lapic.h>
 #include <asm/ioapic.h>
+#include <asm/mce.h>
 
 /* символы из link.ld */
 extern char _heap_start;
@@ -72,6 +73,11 @@ void kmain(uint64_t mb2_addr)
     uart16550_driver_init();
     if (serial_init(1, 115200))
         serial_write_string(1, "[serial] ready\n");
+
+#if defined(__x86_64__) || defined(__i386__)
+    /* после serial: старые записи банков MCA сначала пишутся в лог */
+    mce_init_cpu();
+#endif
 
     if (info->total_memory == 0)
     {

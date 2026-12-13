@@ -1,5 +1,6 @@
 #include <asm/timer.h>
 #include <asm/io.h>
+#include <asm/lapic.h>
 
 /* Чтение текущего значения счетчика PIT */
 uint16_t timer_read_counter(void)
@@ -64,4 +65,9 @@ void timer_init(uint32_t frequency)
     io_write8(PIT_CMD_PORT, PIT_CMD_VALUE);                    /* Command port */
     io_write8(PIT_COUNTER0, (uint8_t)(divisor & 0xFF));        /* Low byte */
     io_write8(PIT_COUNTER0, (uint8_t)((divisor >> 8) & 0xFF)); /* High byte */
+}
+
+void timer_poll_delay_ms(uint32_t ms)
+{
+    lapic_delay_ms(ms);
 }

@@ -37,6 +37,9 @@ struct __attribute__((packed)) idt_ptr
 };
 
 void idt_set_gate(uint16_t num, void (*handler)(), uint16_t sel, uint8_t flags);
+void idt_set_ist(uint16_t num, uint8_t ist);
+/* #DF, NMI и #MC на IST-стеки (после загрузки TSS BSP) */
+void idt_enable_ist(void);
 void idt_install(void);
 
 struct idt_ptr *idt_get_ptr(void);

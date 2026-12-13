@@ -6,6 +6,7 @@
 #include <asm/lapic.h>
 #include <asm/tlb.h>
 #include <asm/tss.h>
+#include <asm/mce.h>
 #include <asm/idt.h>
 #include <asm/cpu.h>
 #include <asm/io.h>
@@ -191,6 +192,9 @@ void ap_main(uint32_t cpu_index)
     struct idt_ptr *idtp = idt_get_ptr();
     if (idtp)
         lidt_load(idtp);
+
+    /* Machine Check на этом ядре */
+    mce_init_cpu();
 
     /* AP не используют PIC: LINT0 маскируется */
     lapic_init(g_lapic_base);
@@ -400,7 +404,8 @@ uint32_t smp_init(void)
         /* стек и idle-контекст готовим заранее на BSP; стек отозванного запуска переиспользуется */
         if (!g_ap_stack[next_index])
             g_ap_stack[next_index] = (uint8_t *)malloc(AP_STACK_SIZE);
-        if (!g_ap_stack[next_index] || !smp_idle_task(next_index))
+        if (!g_ap_stack[next_index] || !tss_alloc_ist_stacks(next_index) ||
+            !smp_idle_task(next_index))
         {
             if (g_ap_stack[next_index])
                 free(g_ap_stack[next_index]);

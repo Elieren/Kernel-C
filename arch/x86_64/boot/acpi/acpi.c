@@ -17,6 +17,8 @@
 #define MADT_TYPE_ISO 2
 #define MADT_TYPE_LAPIC_OVERRIDE 5
 #define MADT_TYPE_LAPIC_X2APIC 9
+#define MADT_TYPE_LAPIC_NMI 4
+#define MADT_TYPE_X2APIC_NMI 0xA
 
 static acpi_info_t g_acpi;
 static uint64_t g_rsdp = 0;
@@ -108,7 +110,7 @@ uint64_t acpi_find_table(const char *signature)
     return scan_root_table((uint64_t)rd32(g_rsdp + 16), 0, signature);
 }
 
-static void add_cpu(uint32_t id, uint8_t flags)
+static void add_cpu(uint32_t id, uint32_t uid, uint8_t flags)
 {
     if (g_acpi.cpu_count >= ACPI_MAX_CPUS)
         return;
@@ -120,7 +122,7 @@ static void add_cpu(uint32_t id, uint8_t flags)
 
     acpi_cpu_t *c = &g_acpi.cpus[g_acpi.cpu_count++];
     c->apic_id = id;
-    c->processor_id = id;
+    c->processor_id = uid;
     c->enabled = (flags & 0x1) != 0;
     c->online = false;
     c->is_bsp = false;
@@ -156,12 +158,13 @@ static void parse_madt(uint64_t madt)
 
         if (type == MADT_TYPE_LAPIC && elen >= 8)
         {
-            add_cpu(rd8(p + 3), rd8(p + 4));
+            /* uid=2, apic id=3, flags=4 */
+            add_cpu(rd8(p + 3), rd8(p + 2), rd8(p + 4));
         }
         else if (type == MADT_TYPE_LAPIC_X2APIC && elen >= 16)
         {
-            /* x2APIC: полный 32-битный id */
-            add_cpu(rd32(p + 4), rd8(p + 8));
+            /* x2APIC: apic id=4, flags=8, uid=12 */
+            add_cpu(rd32(p + 4), rd32(p + 12), rd8(p + 8));
         }
         else if (type == MADT_TYPE_LAPIC_OVERRIDE && elen >= 12)
         {
@@ -176,6 +179,29 @@ static void parse_madt(uint64_t madt)
                 io->id = rd8(p + 2);
                 io->addr = (uint64_t)rd32(p + 4);
                 io->gsi_base = rd32(p + 8);
+            }
+        }
+        else if (type == MADT_TYPE_LAPIC_NMI && elen >= 6)
+        {
+            /* uid=2 (0xFF = все), flags=3, lint=5 */
+            if (g_acpi.lapic_nmi_count < ACPI_MAX_LAPIC_NMI)
+            {
+                acpi_lapic_nmi_t *n = &g_acpi.lapic_nmis[g_acpi.lapic_nmi_count++];
+                uint8_t uid = rd8(p + 2);
+                n->processor_uid = uid == 0xFF ? ACPI_NMI_ALL_CPUS : uid;
+                n->flags = rd16(p + 3);
+                n->lint = rd8(p + 5);
+            }
+        }
+        else if (type == MADT_TYPE_X2APIC_NMI && elen >= 12)
+        {
+            /* flags=2, uid=4 (0xFFFFFFFF = все), lint=8 */
+            if (g_acpi.lapic_nmi_count < ACPI_MAX_LAPIC_NMI)
+            {
+                acpi_lapic_nmi_t *n = &g_acpi.lapic_nmis[g_acpi.lapic_nmi_count++];
+                n->flags = rd16(p + 2);
+                n->processor_uid = rd32(p + 4);
+                n->lint = rd8(p + 8);
             }
         }
         else if (type == MADT_TYPE_ISO && elen >= 10)
@@ -273,6 +299,18 @@ void acpi_dump_to_serial(void)
         kformat(buf, sizeof(buf), "[acpi]   iso%u bus=%u irq=%u -> gsi=%u flags=0x%x\n",
                 (unsigned)i, (unsigned)a->isos[i].bus, (unsigned)a->isos[i].src_irq,
                 (unsigned)a->isos[i].gsi, (unsigned)a->isos[i].flags);
+        serial_write_string(1, buf);
+    }
+
+    for (uint32_t i = 0; i < a->lapic_nmi_count; i++)
+    {
+        const acpi_lapic_nmi_t *n = &a->lapic_nmis[i];
+        if (n->processor_uid == ACPI_NMI_ALL_CPUS)
+            kformat(buf, sizeof(buf), "[acpi]   lapic-nmi uid=all lint%u flags=0x%x\n",
+                    (unsigned)n->lint, (unsigned)n->flags);
+        else
+            kformat(buf, sizeof(buf), "[acpi]   lapic-nmi uid=%u lint%u flags=0x%x\n",
+                    (unsigned)n->processor_uid, (unsigned)n->lint, (unsigned)n->flags);
         serial_write_string(1, buf);
     }
 

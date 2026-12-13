@@ -4,6 +4,7 @@
 #include "arch/x86_64/interrupt/isr.h"
 #include <asm/pic.h>
 #include <asm/lapic.h>
+#include <asm/tss.h>
 
 // массив указателей на заглушки 0..31
 static struct idt_entry idt[IDT_ENTRIES];
@@ -30,6 +31,21 @@ void idt_set_gate(uint16_t num, void (*handler)(), uint16_t sel, uint8_t flags)
     idt[num].offset_mid = (uint16_t)((base >> 16) & 0xFFFF);
     idt[num].offset_high = (uint32_t)((base >> 32) & 0xFFFFFFFF);
     idt[num].zero = 0;
+}
+
+/* ist: 1..7 — номер стека IST, 0 — без IST */
+void idt_set_ist(uint16_t num, uint8_t ist)
+{
+    if (num >= IDT_ENTRIES)
+        return;
+    idt[num].ist = ist & 0x7;
+}
+
+void idt_enable_ist(void)
+{
+    idt_set_ist(8, IST_DOUBLE_FAULT);
+    idt_set_ist(2, IST_NMI);
+    idt_set_ist(18, IST_MACHINE_CHECK);
 }
 
 struct idt_ptr *idt_get_ptr(void)
@@ -61,6 +77,12 @@ void idt_install(void)
     {
         idt_set_gate(i, stubs[i], KERNEL_CODE_SEL, IDT_GATE_INT);
     }
+
+    /* int3 и into доступны из ring 3 */
+    idt_set_gate(3, isr_stub_3, KERNEL_CODE_SEL, IDT_GATE_SYSCALL);
+    idt_set_gate(4, isr_stub_4, KERNEL_CODE_SEL, IDT_GATE_SYSCALL);
+
+    /* IST включается в tss_load_for_cpu(0), после загрузки TSS */
 
     /* IRQ handlers (timer, keyboard) и системный вызов (DPL=3 -> 0xEE) */
     idt_set_gate(TIMER, isr32, KERNEL_CODE_SEL, IDT_GATE_INT);

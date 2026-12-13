@@ -7,8 +7,6 @@ ARCH_ASM_SRCS := \
 	arch/x86_64/boot/kernel.asm \
 	arch/x86_64/boot/smp/trampoline.asm \
 	arch/x86_64/tables/lidt_load.asm \
-	arch/x86_64/interrupt/isr_stub_13.asm \
-	arch/x86_64/interrupt/isr_stub_14.asm \
 	arch/x86_64/interrupt/isr32.asm \
 	arch/x86_64/interrupt/isr33.asm \
 	arch/x86_64/interrupt/isr44.asm \
@@ -33,6 +31,8 @@ ARCH_C_SRCS := \
 	arch/x86_64/kernel/smp/smp.c \
 	arch/x86_64/kernel/sched/multitask.c \
 	arch/x86_64/kernel/fpu/fpu.c \
+	arch/x86_64/kernel/exception/exception.c \
+	arch/x86_64/kernel/mce/mce.c \
 	arch/x86_64/kernel/power/poweroff.c \
 	arch/x86_64/kernel/power/reboot.c \
 	arch/x86_64/kernel/panic/panic.c \

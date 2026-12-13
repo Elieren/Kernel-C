@@ -3,6 +3,7 @@
 
 global isr_spurious
 isr_spurious:
+    ; %gs не трогаем
     iretq
 
 section .note.GNU-stack

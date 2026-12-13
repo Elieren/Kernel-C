@@ -3,6 +3,7 @@
 
 #include <stdint.h>
 #include <stddef.h>
+#include <stdbool.h>
 
 /* TSS структура для 64-bit режима */
 typedef struct
@@ -30,6 +31,13 @@ typedef struct
 /* Должно совпадать с MAX_CPUS в kernel.asm и SMP_MAX_CPUS */
 #define MAX_TSS 1024
 
+/* Отдельные стеки #DF, NMI, #MC; номер = поле istN в TSS и ist в шлюзе IDT */
+#define IST_DOUBLE_FAULT 1
+#define IST_NMI 2
+#define IST_MACHINE_CHECK 3
+#define IST_COUNT 3
+#define IST_STACK_SIZE (16 * 1024)
+
 /* Инициализирует TSS ядра cpu и пишет дескриптор в GDT (без ltr) */
 void tss_init_cpu(uint32_t cpu);
 
@@ -41,5 +49,8 @@ void tss_load_for_cpu(uint32_t cpu);
 void tss_update_rsp0(uint64_t rsp0);
 
 void tss_set_rsp0_for_cpu(uint32_t cpu, uint64_t rsp0);
+
+/* IST-стеки AP, вызывает BSP до запуска ядра (у cpu 0 статические) */
+bool tss_alloc_ist_stacks(uint32_t cpu);
 
 #endif

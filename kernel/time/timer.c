@@ -17,6 +17,13 @@ void wait(uint32_t delay_seconds)
     if (delay_seconds == 0)
         return;
 
+    /* при IF=0 (panic) тики не идут: считаем опросом PIT */
+    if (!(save_flags() & 0x200))
+    {
+        timer_poll_delay_ms(delay_seconds * 1000u);
+        return;
+    }
+
     /* Запоминаем начальное время с максимальной точностью */
     uint32_t start_seconds = seconds;
     uint16_t start_tick_time = tick_time;

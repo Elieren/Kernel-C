@@ -4,10 +4,7 @@
 
 #include <stdint.h>
 
-/*
- * Загрузочные заглушки для CPU-исключений (векторы 0–31).
- * Реализованы в isr_stubs.asm с макросом DECLARE_ISR.
- */
+/* Точки входа CPU-исключений (векторы 0–31): isr_stubs.asm -> exception_dispatch() */
 extern void isr_stub_0();
 extern void isr_stub_1();
 extern void isr_stub_2();

@@ -849,7 +849,20 @@ void task_kill_foreground(void)
 
 void kill_all_tasks(void)
 {
-    unsigned long flags = spin_lock_irqsave(&g_sched_lock);
+    /* из panic(), в том числе из исключения посреди кода с g_sched_lock: ждём ограниченно */
+    unsigned long flags;
+    int locked = 0;
+    for (uint32_t spins = 0; spins < 10000000u; spins++)
+    {
+        if (spin_trylock_irqsave(&g_sched_lock, &flags))
+        {
+            locked = 1;
+            break;
+        }
+        cpu_relax();
+    }
+    if (!locked)
+        return;
 
     if (!task_ring)
     {
@@ -877,10 +890,8 @@ void kill_all_tasks(void)
 
     spin_unlock_irqrestore(&g_sched_lock, flags);
 
-    // Удаляем все завершенные задачи из кольца
-    reap_zombies();
-
-    /* g_current_cpu — забота планировщика; busy-задачи reap_zombies() откладывает сам */
+    /* reap_zombies() не зовём: берёт g_heap_lock и шлёт TLB shootdown, а panic()
+     * мог прийти из malloc/free; задачи приберёт halt_system() */
 }
 
 /* Завершает все задачи с освобождением ресурсов. Вызывается только из паники.
