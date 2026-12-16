@@ -75,7 +75,7 @@ static void mce_log_bank(uint32_t cpu, uint32_t bank, uint64_t status, const cha
     uint64_t misc = (status & MCI_STATUS_MISCV) ? rdmsr(MSR_MC_MISC(bank)) : 0;
 
     kformat(buf, sizeof(buf),
-            "[mce] %scpu%u bank%u status=0x%llx addr=0x%llx misc=0x%llx%s%s%s%s mca=0x%x model=0x%x\n",
+            "[mce] %scpu%u bank%u status=0x%llX addr=0x%llX misc=0x%llX%s%s%s%s mca=0x%X model=0x%X\n",
             prefix, (unsigned)cpu, (unsigned)bank,
             (unsigned long long)status, (unsigned long long)addr, (unsigned long long)misc,
             (status & MCI_STATUS_UC) ? " UC" : " CE",
@@ -142,7 +142,7 @@ bool mce_handle(char *summary, size_t size)
     }
 
     uint64_t mcg = rdmsr(MSR_MCG_STATUS);
-    kformat(buf, sizeof(buf), "[mce] cpu%u MCG_STATUS=0x%llx (RIPV=%u EIPV=%u MCIP=%u)\n",
+    kformat(buf, sizeof(buf), "[mce] cpu%u MCG_STATUS=0x%llX (RIPV=%u EIPV=%u MCIP=%u)\n",
             (unsigned)cpu, (unsigned long long)mcg,
             (unsigned)!!(mcg & MCG_STATUS_RIPV), (unsigned)!!(mcg & MCG_STATUS_EIPV),
             (unsigned)!!(mcg & MCG_STATUS_MCIP));
@@ -169,7 +169,7 @@ bool mce_handle(char *summary, size_t size)
 
         if (!have_summary || bank_fatal)
         {
-            kformat(summary, size, "bank%u status=0x%llx MCG_STATUS=0x%llx",
+            kformat(summary, size, "bank%u status=0x%llX MCG_STATUS=0x%llX",
                     (unsigned)i, (unsigned long long)st, (unsigned long long)mcg);
             have_summary = true;
         }
@@ -178,7 +178,7 @@ bool mce_handle(char *summary, size_t size)
     if (valid == 0)
     {
         /* Intel шлёт #MC всем ядрам: без своих записей ядро — свидетель */
-        kformat(summary, size, "no valid MCA bank, MCG_STATUS=0x%llx", (unsigned long long)mcg);
+        kformat(summary, size, "no valid MCA bank, MCG_STATUS=0x%llX", (unsigned long long)mcg);
         if (fatal)
             return false;
         wrmsr(MSR_MCG_STATUS, 0);

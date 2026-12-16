@@ -1,13 +1,15 @@
 #include "drivers/video/video.h"
 #include "formatting.h"
+#include "format_double.h"
 #include "lib/string/string.h"
 #include <stdint.h>
 #include <limits.h>
 
 #define TEMP_BUFFER_SIZE 64
-#define DIGIT_CHARS "0123456789ABCDEF"
+#define DIGITS_LOWER "0123456789abcdef"
+#define DIGITS_UPPER "0123456789ABCDEF"
 
-static void utoa_unsigned(unsigned long long value, char *out, int base)
+static void utoa_unsigned(unsigned long long value, char *out, int base, const char *digits)
 {
     char tmp[TEMP_BUFFER_SIZE];
     int pos = 0;
@@ -21,7 +23,7 @@ static void utoa_unsigned(unsigned long long value, char *out, int base)
 
     while (value && pos < TEMP_BUFFER_SIZE - 1)
     {
-        tmp[pos++] = DIGIT_CHARS[value % base];
+        tmp[pos++] = digits[value % base];
         value /= base;
     }
 
@@ -40,33 +42,62 @@ static void itoa_signed(long long value, char *out)
         *out++ = '-';
         if (value == LLONG_MIN)
         {
-            utoa_unsigned((unsigned long long)(-(value + 1)) + 1ULL, out, 10);
+            utoa_unsigned((unsigned long long)(-(value + 1)) + 1ULL, out, 10, DIGITS_LOWER);
         }
         else
         {
-            utoa_unsigned((unsigned long long)(-value), out, 10);
+            utoa_unsigned((unsigned long long)(-value), out, 10, DIGITS_LOWER);
         }
     }
     else
     {
-        utoa_unsigned((unsigned long long)value, out, 10);
+        utoa_unsigned((unsigned long long)value, out, 10, DIGITS_LOWER);
     }
 }
 
-static void append_padded(char **pp, char *end, const char *s, int width, char pad)
+static void append_padded(char **pp, char *end, const char *s, int width, char pad,
+                          int left, int precision)
 {
-    int len = strlen(s);
+    int len = (int)strlen(s);
+
+    if (precision >= 0 && precision < len)
+        len = precision;
+
     int padcnt = (width > len) ? (width - len) : 0;
 
-    while (padcnt-- > 0 && *pp < end - 1)
+    if (!left)
     {
-        *(*pp)++ = pad;
+        while (padcnt-- > 0 && *pp < end - 1)
+            *(*pp)++ = pad;
     }
 
-    while (*s && *pp < end - 1)
+    for (int i = 0; i < len && *pp < end - 1; i++)
+        *(*pp)++ = s[i];
+
+    if (left)
     {
-        *(*pp)++ = *s++;
+        while (padcnt-- > 0 && *pp < end - 1)
+            *(*pp)++ = ' ';
     }
+}
+
+/* va_arg(.., double) в ядре не скомпилируется: берём биты из va_list по SysV ABI */
+static uint64_t next_double_bits(va_list args)
+{
+    const void *src;
+
+    if (args->fp_offset < 6 * 8 + 8 * 16) /* ещё в сохранённых xmm0..xmm7 */
+    {
+        src = (const char *)args->reg_save_area + args->fp_offset;
+        args->fp_offset += 16;
+    }
+    else
+    {
+        src = args->overflow_arg_area;
+        args->overflow_arg_area = (char *)args->overflow_arg_area + 8;
+    }
+
+    return *(const uint64_t *)src;
 }
 
 static int simple_vsnprintf(char *buf, size_t size, const char *fmt, va_list args)
@@ -87,10 +118,14 @@ static int simple_vsnprintf(char *buf, size_t size, const char *fmt, va_list arg
 
         fmt++;
         char padchar = ' ';
+        int left = 0;
 
-        if (*fmt == '0')
+        while (*fmt == '-' || *fmt == '0')
         {
-            padchar = '0';
+            if (*fmt == '-')
+                left = 1;
+            else
+                padchar = '0';
             fmt++;
         }
 
@@ -100,6 +135,23 @@ static int simple_vsnprintf(char *buf, size_t size, const char *fmt, va_list arg
             width = width * 10 + (*fmt - '0');
             fmt++;
         }
+
+        int precision = -1;
+        if (*fmt == '.')
+        {
+            fmt++;
+            precision = 0;
+            while (*fmt >= '0' && *fmt <= '9')
+            {
+                /* для %f точность дальше режет format_double_bits() */
+                if (precision < 100000)
+                    precision = precision * 10 + (*fmt - '0');
+                fmt++;
+            }
+        }
+
+        if (left)
+            padchar = ' ';
 
         // Обработка модификаторов длины
         int is_long = 0, is_longlong = 0;
@@ -128,7 +180,7 @@ static int simple_vsnprintf(char *buf, size_t size, const char *fmt, va_list arg
         case 's':
         {
             const char *s = va_arg(args, const char *);
-            append_padded(&p, end, s ? s : "(null)", width, padchar);
+            append_padded(&p, end, s ? s : "(null)", width, padchar, left, precision);
             break;
         }
         case 'd':
@@ -137,15 +189,34 @@ static int simple_vsnprintf(char *buf, size_t size, const char *fmt, va_list arg
             long long v = is_longlong ? va_arg(args, long long) : is_long ? va_arg(args, long)
                                                                           : va_arg(args, int);
             itoa_signed(v, temp);
-            append_padded(&p, end, temp, width, padchar);
+            append_padded(&p, end, temp, width, padchar, left, -1);
+            break;
+        }
+        case 'f':
+        {
+            char num[FORMAT_DOUBLE_MAX_LEN];
+            uint64_t bits = next_double_bits(args);
+            int len = format_double_bits(num, sizeof(num), bits, precision);
+            const char *s = num;
+
+            if (((bits >> 52) & 0x7FF) == 0x7FF)
+                padchar = ' '; /* inf и nan нулями не дополняются */
+            else if (padchar == '0' && *s == '-' && width > len)
+            {
+                if (p < end - 1)
+                    *p++ = '-'; /* нули идут после знака */
+                s++;
+                width--;
+            }
+            append_padded(&p, end, s, width, padchar, left, -1);
             break;
         }
         case 'u':
         {
             unsigned long long v = is_longlong ? va_arg(args, unsigned long long) : is_long ? va_arg(args, unsigned long)
                                                                                             : va_arg(args, unsigned int);
-            utoa_unsigned(v, temp, 10);
-            append_padded(&p, end, temp, width, padchar);
+            utoa_unsigned(v, temp, 10, DIGITS_LOWER);
+            append_padded(&p, end, temp, width, padchar, left, -1);
             break;
         }
         case 'x':
@@ -153,8 +224,8 @@ static int simple_vsnprintf(char *buf, size_t size, const char *fmt, va_list arg
         {
             unsigned long long v = is_longlong ? va_arg(args, unsigned long long) : is_long ? va_arg(args, unsigned long)
                                                                                             : va_arg(args, unsigned int);
-            utoa_unsigned(v, temp, 16);
-            append_padded(&p, end, temp, width, padchar);
+            utoa_unsigned(v, temp, 16, *fmt == 'X' ? DIGITS_UPPER : DIGITS_LOWER);
+            append_padded(&p, end, temp, width, padchar, left, -1);
             break;
         }
         case 'p':
@@ -165,8 +236,8 @@ static int simple_vsnprintf(char *buf, size_t size, const char *fmt, va_list arg
                 *p++ = 'x';
             }
             void *ptr = va_arg(args, void *);
-            utoa_unsigned((unsigned long long)(uintptr_t)ptr, temp, 16);
-            append_padded(&p, end, temp, width, padchar);
+            utoa_unsigned((unsigned long long)(uintptr_t)ptr, temp, 16, DIGITS_LOWER);
+            append_padded(&p, end, temp, width, padchar, left, -1);
             break;
         }
         case 'c':
@@ -203,20 +274,7 @@ int vkformat(char *buffer, size_t size, const char *format, va_list args)
     return simple_vsnprintf(buffer, size, format, args);
 }
 
-int kformat(char *buffer, size_t size, const char *format, ...)
-{
-    if (!buffer || size == 0 || !format)
-        return -1;
-
-    va_list args;
-    va_start(args, format);
-    int result = simple_vsnprintf(buffer, size, format, args);
-    va_end(args);
-
-    return result;
-}
-
-int kprint(const uint8_t type, const char *format, ...)
+int vkprint(const uint8_t type, const char *format, va_list args)
 {
     if (!format)
     {
@@ -238,10 +296,7 @@ int kprint(const uint8_t type, const char *format, ...)
     }
 
     char buffer[KPRINT_BUFFER_SIZE];
-    va_list args;
-    va_start(args, format);
     int r = simple_vsnprintf(buffer, sizeof(buffer), format, args);
-    va_end(args);
 
     if (r < 0)
     {

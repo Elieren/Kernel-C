@@ -9,6 +9,9 @@ $(BUILD_DIR)/%.asm.o: %.asm
 	 $(AS) $(ASMFLAGS) -I. -M -MF $(@:.o=.d) -MT $@ -MP $<
 	 $(AS) $(ASMFLAGS) -I. $< -o $@
 
+# *_fpu.c собираются с FPU и SSE, остальное ядро без них
+$(BUILD_DIR)/%_fpu.c.o: BASE_CFLAGS := $(filter-out -mgeneral-regs-only,$(BASE_CFLAGS))
+
 # Правило для компиляции C файлов
 $(BUILD_DIR)/%.c.o: %.c
 	@mkdir -p  $(dir $@)

@@ -34,16 +34,22 @@ uint64_t *prepare_initial_stack(void (*entry)(void),
     sp[17] = (uint64_t)entry;    /* rip */
     sp[19] = 0x202;              /* rflags (IF=1) */
 
+    /* По ABI на входе в функцию RSP + 8 кратен 16, иначе movaps даёт #GP */
+    uintptr_t stack_top = (uintptr_t)(user_mode ? user_stack_top : kstack_top) & ~0xFULL;
+    uint64_t entry_rsp = stack_top - 8;
+
     if (user_mode)
     {
+        *(uint64_t *)entry_rsp = 0; /* вместо адреса возврата */
         sp[18] = USER_CS;
-        sp[20] = (uint64_t)user_stack_top;
+        sp[20] = entry_rsp;
         sp[21] = USER_SS;
     }
     else
     {
         sp[18] = 0x08;
-        sp[20] = (uint64_t)kstack_top;
+        /* iretq в 64-битном режиме снимает RSP и SS и без смены кольца */
+        sp[20] = entry_rsp;
         sp[21] = 0x10;
     }
 

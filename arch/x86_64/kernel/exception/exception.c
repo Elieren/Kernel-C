@@ -142,7 +142,7 @@ static void exc_log_selector(const exception_frame_t *f)
     static const char *const tables[4] = {"GDT", "IDT", "LDT", "IDT"};
     char buf[96];
 
-    kformat(buf, sizeof(buf), "[exception]   selector: ext=%u table=%s index=0x%x\n",
+    kformat(buf, sizeof(buf), "[exception]   selector: ext=%u table=%s index=0x%X\n",
             (unsigned)(f->error_code & 1), tables[(f->error_code >> 1) & 3],
             (unsigned)((f->error_code >> 3) & 0x1FFF));
     exc_puts(buf);
@@ -153,7 +153,7 @@ static void exc_log_page_fault(const exception_frame_t *f, uint64_t cr2)
     char buf[192];
     uint64_t e = f->error_code;
 
-    kformat(buf, sizeof(buf), "[exception]   #PF: cr2=0x%llx %s, %s, %s%s%s%s%s%s\n",
+    kformat(buf, sizeof(buf), "[exception]   #PF: cr2=0x%llX %s, %s, %s%s%s%s%s%s\n",
             (unsigned long long)cr2,
             (e & PF_P) ? "protection violation" : "page not present",
             (e & PF_I) ? "instruction fetch" : (e & PF_W) ? "write" : "read",
@@ -176,26 +176,26 @@ static void exc_log_frame(const exception_frame_t *f, const char *what)
             what ? ": " : "", what ? what : "");
     exc_puts(buf);
 
-    kformat(buf, sizeof(buf), "[exception]   rip=0x%llx cs=0x%llx rflags=0x%llx err=0x%llx\n",
+    kformat(buf, sizeof(buf), "[exception]   rip=0x%llX cs=0x%llX rflags=0x%llX err=0x%llX\n",
             (unsigned long long)f->rip, (unsigned long long)f->cs,
             (unsigned long long)f->rflags, (unsigned long long)f->error_code);
     exc_puts(buf);
-    kformat(buf, sizeof(buf), "[exception]   rsp=0x%llx ss=0x%llx rbp=0x%llx\n",
+    kformat(buf, sizeof(buf), "[exception]   rsp=0x%llX ss=0x%llX rbp=0x%llX\n",
             (unsigned long long)f->rsp, (unsigned long long)f->ss, (unsigned long long)f->rbp);
     exc_puts(buf);
-    kformat(buf, sizeof(buf), "[exception]   rax=0x%llx rbx=0x%llx rcx=0x%llx rdx=0x%llx\n",
+    kformat(buf, sizeof(buf), "[exception]   rax=0x%llX rbx=0x%llX rcx=0x%llX rdx=0x%llX\n",
             (unsigned long long)f->rax, (unsigned long long)f->rbx,
             (unsigned long long)f->rcx, (unsigned long long)f->rdx);
     exc_puts(buf);
-    kformat(buf, sizeof(buf), "[exception]   rsi=0x%llx rdi=0x%llx r8=0x%llx r9=0x%llx\n",
+    kformat(buf, sizeof(buf), "[exception]   rsi=0x%llX rdi=0x%llX r8=0x%llX r9=0x%llX\n",
             (unsigned long long)f->rsi, (unsigned long long)f->rdi,
             (unsigned long long)f->r8, (unsigned long long)f->r9);
     exc_puts(buf);
-    kformat(buf, sizeof(buf), "[exception]   r10=0x%llx r11=0x%llx r12=0x%llx r13=0x%llx\n",
+    kformat(buf, sizeof(buf), "[exception]   r10=0x%llX r11=0x%llX r12=0x%llX r13=0x%llX\n",
             (unsigned long long)f->r10, (unsigned long long)f->r11,
             (unsigned long long)f->r12, (unsigned long long)f->r13);
     exc_puts(buf);
-    kformat(buf, sizeof(buf), "[exception]   r14=0x%llx r15=0x%llx\n",
+    kformat(buf, sizeof(buf), "[exception]   r14=0x%llX r15=0x%llX\n",
             (unsigned long long)f->r14, (unsigned long long)f->r15);
     exc_puts(buf);
 
@@ -233,8 +233,8 @@ static void exc_fatal(const exception_frame_t *f, const char *detail)
 
     kformat(stop, sizeof(stop),
             "%s (%s, %s mode, cpu%u)\n"
-            "   RIP=0x%llx CS=0x%llx RFLAGS=0x%llx\n"
-            "   RSP=0x%llx SS=0x%llx ERR=0x%llx%s%s",
+            "   RIP=0x%llX CS=0x%llX RFLAGS=0x%llX\n"
+            "   RSP=0x%llX SS=0x%llX ERR=0x%llX%s%s",
             ei->stop_code, ei->mnemonic, exc_mode(f), (unsigned)smp_cpu_index(),
             (unsigned long long)f->rip, (unsigned long long)f->cs,
             (unsigned long long)f->rflags, (unsigned long long)f->rsp,
@@ -286,7 +286,7 @@ static void handle_debug(exception_frame_t *f)
     /* DR6 «липкий»: CPU не сбрасывает его сам */
     __asm__ volatile("mov %0, %%dr6" ::"r"((uint64_t)DR6_RESET));
 
-    kformat(detail, sizeof(detail), "dr6=0x%llx%s%s", (unsigned long long)dr6,
+    kformat(detail, sizeof(detail), "dr6=0x%llX%s%s", (unsigned long long)dr6,
             (dr6 & DR6_BS) ? " single-step" : "",
             (dr6 & DR6_B0_B3) ? " breakpoint" : "");
 
@@ -338,7 +338,7 @@ static void handle_nmi(const exception_frame_t *f)
         io_write8(NMI_REASON_PORT, ctl & ~NMI_REASON_CLEAR_IOCHK);
     }
 
-    kformat(detail, sizeof(detail), "port 0x61=0x%x%s%s, continuing",
+    kformat(detail, sizeof(detail), "port 0x61=0x%X%s%s, continuing",
             (unsigned)reason,
             (reason & NMI_REASON_SERR) ? " [SERR: memory/PCI system error]" : "",
             (reason & NMI_REASON_IOCHK) ? " [IOCHK: I/O channel error]" : "");
@@ -366,7 +366,7 @@ static void handle_x87_error(const exception_frame_t *f)
     char detail[48];
 
     __asm__ volatile("fnstsw %0" : "=m"(fsw));
-    kformat(detail, sizeof(detail), "fsw=0x%x", (unsigned)fsw);
+    kformat(detail, sizeof(detail), "fsw=0x%X", (unsigned)fsw);
 
     if (exc_from_user(f))
         __asm__ volatile("fnclex");
@@ -379,7 +379,7 @@ static void handle_simd_error(const exception_frame_t *f)
     char detail[48];
 
     __asm__ volatile("stmxcsr %0" : "=m"(mxcsr));
-    kformat(detail, sizeof(detail), "mxcsr=0x%x", (unsigned)mxcsr);
+    kformat(detail, sizeof(detail), "mxcsr=0x%X", (unsigned)mxcsr);
 
     if (exc_from_user(f))
     {
@@ -395,7 +395,7 @@ static void handle_page_fault(const exception_frame_t *f)
     uint64_t cr2 = read_cr2();
     char detail[48];
 
-    kformat(detail, sizeof(detail), "CR2=0x%llx", (unsigned long long)cr2);
+    kformat(detail, sizeof(detail), "CR2=0x%llX", (unsigned long long)cr2);
     exc_fault(f, EXIT_SIGSEGV, detail);
 }
 

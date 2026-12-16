@@ -279,7 +279,7 @@ void acpi_dump_to_serial(void)
     serial_write_string(1, a->madt_found ? "found" : "missing");
     serial_write_string(1, "\n");
 
-    kformat(buf, sizeof(buf), "[acpi] lapic_base=0x%llx cpus=%u enabled=%u ioapic=%u iso=%u\n",
+    kformat(buf, sizeof(buf), "[acpi] lapic_base=0x%llX cpus=%u enabled=%u ioapic=%u iso=%u\n",
             (unsigned long long)a->lapic_base,
             (unsigned)a->cpu_count, (unsigned)a->enabled_count,
             (unsigned)a->ioapic_count, (unsigned)a->iso_count);
@@ -287,7 +287,7 @@ void acpi_dump_to_serial(void)
 
     for (uint32_t i = 0; i < a->ioapic_count; i++)
     {
-        kformat(buf, sizeof(buf), "[acpi]   ioapic%u id=%u addr=0x%llx gsi_base=%u\n",
+        kformat(buf, sizeof(buf), "[acpi]   ioapic%u id=%u addr=0x%llX gsi_base=%u\n",
                 (unsigned)i, (unsigned)a->ioapics[i].id,
                 (unsigned long long)a->ioapics[i].addr,
                 (unsigned)a->ioapics[i].gsi_base);
@@ -296,7 +296,7 @@ void acpi_dump_to_serial(void)
 
     for (uint32_t i = 0; i < a->iso_count; i++)
     {
-        kformat(buf, sizeof(buf), "[acpi]   iso%u bus=%u irq=%u -> gsi=%u flags=0x%x\n",
+        kformat(buf, sizeof(buf), "[acpi]   iso%u bus=%u irq=%u -> gsi=%u flags=0x%X\n",
                 (unsigned)i, (unsigned)a->isos[i].bus, (unsigned)a->isos[i].src_irq,
                 (unsigned)a->isos[i].gsi, (unsigned)a->isos[i].flags);
         serial_write_string(1, buf);
@@ -306,10 +306,10 @@ void acpi_dump_to_serial(void)
     {
         const acpi_lapic_nmi_t *n = &a->lapic_nmis[i];
         if (n->processor_uid == ACPI_NMI_ALL_CPUS)
-            kformat(buf, sizeof(buf), "[acpi]   lapic-nmi uid=all lint%u flags=0x%x\n",
+            kformat(buf, sizeof(buf), "[acpi]   lapic-nmi uid=all lint%u flags=0x%X\n",
                     (unsigned)n->lint, (unsigned)n->flags);
         else
-            kformat(buf, sizeof(buf), "[acpi]   lapic-nmi uid=%u lint%u flags=0x%x\n",
+            kformat(buf, sizeof(buf), "[acpi]   lapic-nmi uid=%u lint%u flags=0x%X\n",
                     (unsigned)n->processor_uid, (unsigned)n->lint, (unsigned)n->flags);
         serial_write_string(1, buf);
     }

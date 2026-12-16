@@ -5,6 +5,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "../../kernel/syscall/syscall.h"
+#include "../../lib/graphics/formatting/format_double.h"
 
 #define WHITE 0x00FFFFFFu
 #define RED 0x00FF0000u
@@ -69,6 +70,25 @@ static inline void sys_print_color(const char *s, uint32_t color)
     sys_ioctl(1, TIOCSETCOLOR, color);
     sys_print(s);
     sys_ioctl(1, TIOCSETCOLOR, WHITE);
+}
+
+/* Дробные числа: precision — знаков после точки, < 0 — 6 по умолчанию */
+static inline int sys_format_double(char *out, size_t size, double value, int precision)
+{
+    union
+    {
+        double d;
+        uint64_t u;
+    } v = {value};
+
+    return format_double_bits(out, size, v.u, precision);
+}
+
+static inline void sys_print_double(double value, int precision)
+{
+    char buf[FORMAT_DOUBLE_MAX_LEN];
+    sys_format_double(buf, sizeof(buf), value, precision);
+    sys_print(buf);
 }
 
 /* Память */

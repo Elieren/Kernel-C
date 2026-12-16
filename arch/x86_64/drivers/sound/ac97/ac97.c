@@ -3,12 +3,14 @@
  * разрешённый. Прерывания не используются, sound_tick() опрашивает CIV.
  * Ядро identity-mapped на первые 4 ГиБ, поэтому адрес из кучи годится для DMA. */
 #include "ac97.h"
+#include "ac97_fpu.h"
 #include "drivers/sound/sound.h"
 #include "drivers/bus/pci/pci.h"
 #include "drivers/serial/serial.h"
 #include "lib/graphics/formatting/formatting.h"
 #include "lib/string/string.h"
 #include "mm/malloc/malloc.h"
+#include <asm/fpu.h>
 #include <asm/io.h>
 #include <stdarg.h>
 
@@ -208,14 +210,11 @@ static void reset_playback(ac97_card_t *c)
 
 static void sin_table_init(void)
 {
-    /* Аппроксимация Бхаскары: sin(pi*t/128) ~ 16 t (128-t) / (81920 - 4 t (128-t)), без FPU */
-    for (int t = 0; t < 128; t++)
-    {
-        int64_t u = (int64_t)t * (128 - t);
-        int64_t v = (16 * u * TONE_AMPLITUDE) / (81920 - 4 * u);
-        g_sin[t] = (int16_t)v;
-        g_sin[t + 128] = (int16_t)-v;
-    }
+    kernel_fpu_t fpu;
+
+    kernel_fpu_begin(&fpu);
+    ac97_sin_table_fill(g_sin, TONE_AMPLITUDE);
+    kernel_fpu_end(&fpu);
 }
 
 /* Целое число периодов, чтобы буфер зацикливался без щелчка; возвращает кадры */
@@ -551,7 +550,7 @@ static bool codec_bringup(ac97_card_t *c)
             ac97_udelay(500);
     }
     if (!powered)
-        ac97_log("[ac97] warning: codec power-up bits not all set (0x%04x)\n",
+        ac97_log("[ac97] warning: codec power-up bits not all set (0x%04X)\n",
                  (unsigned)nam_read(c, AC97_NAM_POWERDOWN));
 
     /* VRA: без него только 48 кГц */
@@ -625,7 +624,7 @@ static void ac97_probe(void)
             break;
         }
 
-        ac97_log("[%s] %04x:%04x at %u:%u.%u, VRA=%s\n", c->name,
+        ac97_log("[%s] %04X:%04X at %u:%u.%u, VRA=%s\n", c->name,
                  (unsigned)dev->vendor_id, (unsigned)dev->device_id,
                  (unsigned)dev->bus, (unsigned)dev->device, (unsigned)dev->function,
                  c->vra ? "yes" : "no");
