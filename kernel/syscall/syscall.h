@@ -114,6 +114,9 @@ typedef struct
 
 /* /dev/keyboard: read() отдаёт накопленные символы, 0 — ввода нет */
 
+/* /dev/serial, serial2..serial4 (COM1..COM4): read() и write() не блокируются,
+   write() может записать меньше size; VFS_ERR_BUSY — данных нет или передатчик занят */
+
 /* /dev/mouse: read() отдаёт состояние; pressed/released — события с прошлого read() */
 #define MOUSE_LEFT 1
 #define MOUSE_RIGHT 2

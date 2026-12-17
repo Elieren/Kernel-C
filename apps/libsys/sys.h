@@ -61,8 +61,28 @@ static inline int sys_stat(const char *path, vfs_stat_t *st) { return SYS2(SYSCA
 static inline int sys_chdir(const char *path) { return SYS1(SYSCALL_CHDIR, path); }
 static inline int sys_getcwd(char *buf, size_t n) { return SYS2(SYSCALL_GETCWD, buf, n); }
 
+/* 0 — записано всё, иначе код ошибки */
+static inline long sys_write_all(int fd, const void *buf, size_t size)
+{
+    const char *p = buf;
+    while (size)
+    {
+        long n = sys_write(fd, p, size);
+        if (n == VFS_ERR_BUSY)
+        {
+            asm volatile("pause");
+            continue;
+        }
+        if (n <= 0)
+            return n ? n : VFS_ERR_IO;
+        p += n;
+        size -= (size_t)n;
+    }
+    return 0;
+}
+
 /* Вывод в консоль (fd 1); ввод — явно через /dev/keyboard */
-static inline void sys_print(const char *s) { sys_write(1, s, sys_strlen(s)); }
+static inline void sys_print(const char *s) { sys_write_all(1, s, sys_strlen(s)); }
 static inline void sys_putchar(char c) { sys_write(1, &c, 1); }
 
 static inline void sys_print_color(const char *s, uint32_t color)

@@ -9,6 +9,10 @@
 #define MOUSE 44
 #define INTERRUPT 0x80
 
+/* COM-порты: IRQ3 — COM2/COM4, IRQ4 — COM1/COM3 */
+#define SERIAL_IRQ3 0x23
+#define SERIAL_IRQ4 0x24
+
 /* IRQ14 (первичный IDE) */
 #define IDE_PRIMARY 0x2E
 

@@ -1,8 +1,9 @@
 /* Символьные устройства в /dev. Каждое — просто свой набор vfs_ops.
- * /dev/sound/ заполняется по найденным звуковым устройствам. */
+ * /dev/sound/ и /dev/serial заполняются по найденным устройствам. */
 #include "fs/vfs/vfs.h"
 #include "drivers/input/keyboard/keyboard.h"
 #include "drivers/input/mouse/mouse.h"
+#include "drivers/serial/serial.h"
 #include "drivers/sound/sound.h"
 #include "kernel/sched/multitask/multitask.h"
 #include <asm/cpu.h>
@@ -11,6 +12,8 @@
 #include "lib/string/string.h"
 
 #define CONSOLE_CHUNK 512
+/* syscall идёт под BKL с выключенными прерываниями */
+#define SERIAL_IO_MAX 256
 #define SOUND_DIR "sound"
 
 /* какой каталог открыт: vfs_file_t.node */
@@ -78,6 +81,40 @@ static long mouse_read(vfs_file_t *f, void *buf, size_t size)
     };
     return read_struct(buf, size, &r, sizeof(r));
 }
+
+/* /dev/serial: неблокирующее чтение, VFS_ERR_BUSY — байтов пока нет */
+static long serial_read(vfs_file_t *f, void *buf, size_t size)
+{
+    char *out = buf;
+    size_t n = 0;
+
+    for (; n < size && n < SERIAL_IO_MAX; n++)
+    {
+        char c;
+        if (!serial_try_read_char(serial_port(f->node), &c))
+            break;
+        out[n] = c;
+    }
+    return n || !size ? (long)n : VFS_ERR_BUSY;
+}
+
+/* /dev/serial: неблокирующая запись, VFS_ERR_BUSY — передатчик занят */
+static long serial_write(vfs_file_t *f, const void *buf, size_t size)
+{
+    const char *in = buf;
+    uint16_t port = serial_port(f->node);
+
+    size_t n = 0;
+
+    while (n < size && n < SERIAL_IO_MAX && serial_can_write(port))
+        serial_write_char(port, in[n++]);
+    return n || !size ? (long)n : VFS_ERR_BUSY;
+}
+
+static const vfs_ops_t serial_dev_ops = {
+    .read = serial_read,
+    .write = serial_write,
+};
 
 /* Драйвер видео печатает строки с '\0' и перерисовывает экран на каждый
  * вызов, поэтому вывод идёт порциями. Позиционный write — одна порция. */
@@ -308,8 +345,9 @@ static int devfs_open(vfs_file_t *f, const char *path, int flags)
     }
 
     int snd = find_sound(path);
-    int i = snd < 0 ? find_device(path) : -1;
-    if (snd < 0 && i < 0)
+    int ser = snd < 0 ? serial_find(path) : -1;
+    int i = snd < 0 && ser < 0 ? find_device(path) : -1;
+    if (snd < 0 && ser < 0 && i < 0)
         return VFS_ERR_NOENT;
     if (flags & O_DIRECTORY)
         return VFS_ERR_NOTDIR;
@@ -318,6 +356,13 @@ static int devfs_open(vfs_file_t *f, const char *path, int flags)
     {
         f->ops = &sound_dev_ops;
         f->node = snd;
+        return VFS_OK;
+    }
+
+    if (ser >= 0)
+    {
+        f->ops = &serial_dev_ops;
+        f->node = ser;
         return VFS_OK;
     }
 
@@ -341,20 +386,39 @@ static int devfs_readdir(vfs_file_t *f, vfs_dirent_t *out)
         return 1;
     }
 
-    /* корень: устройства из таблицы, за ними каталог sound */
-    if (f->offset > DEVICE_COUNT)
-        return 0;
+    /* корень: устройства из таблицы, порты serial, каталог sound */
+    if (f->offset < DEVICE_COUNT)
+    {
+        out->is_dir = 0;
+        strncpy(out->name, devices[f->offset].name, sizeof(out->name) - 1);
+        f->offset++;
+        return 1;
+    }
 
-    out->is_dir = f->offset == DEVICE_COUNT;
-    strncpy(out->name, out->is_dir ? SOUND_DIR : devices[f->offset].name, sizeof(out->name) - 1);
-    f->offset++;
-    return 1;
+    unsigned int idx = f->offset - DEVICE_COUNT;
+    if (idx < (unsigned int)serial_count())
+    {
+        out->is_dir = 0;
+        strncpy(out->name, serial_name((int)idx), sizeof(out->name) - 1);
+        f->offset++;
+        return 1;
+    }
+
+    if (idx == (unsigned int)serial_count())
+    {
+        out->is_dir = 1;
+        strncpy(out->name, SOUND_DIR, sizeof(out->name) - 1);
+        f->offset++;
+        return 1;
+    }
+
+    return 0;
 }
 
 static int devfs_stat(const char *path, vfs_stat_t *out)
 {
     int is_dir = find_dir(path) >= 0;
-    if (!is_dir && find_sound(path) < 0 && find_device(path) < 0)
+    if (!is_dir && find_sound(path) < 0 && serial_find(path) < 0 && find_device(path) < 0)
         return VFS_ERR_NOENT;
     out->size = 0;
     out->type = is_dir ? VFS_TYPE_DIR : VFS_TYPE_CHAR;

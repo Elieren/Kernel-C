@@ -39,10 +39,10 @@ void _start(int argc, char **argv)
     for (int i = 1; i < words; i++)
     {
         if (i > 1)
-            failed |= sys_write(fd, " ", 1) < 0;
-        failed |= sys_write(fd, argv[i], sys_strlen(argv[i])) < 0;
+            failed |= sys_write_all(fd, " ", 1) < 0;
+        failed |= sys_write_all(fd, argv[i], sys_strlen(argv[i])) < 0;
     }
-    failed |= sys_write(fd, "\n", 1) < 0;
+    failed |= sys_write_all(fd, "\n", 1) < 0;
 
     if (fd != 1)
         sys_close(fd);

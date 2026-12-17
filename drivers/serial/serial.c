@@ -1,11 +1,61 @@
 #include "serial.h"
+#include "lib/string/string.h"
 #include <stddef.h>
 
 static const serial_ops_t *active = NULL;
 
+typedef struct
+{
+    char name[SERIAL_NAME_MAX];
+    uint16_t port;
+} serial_device_t;
+
+/* Заполняется до планировщика, лок не нужен */
+static serial_device_t g_devices[SERIAL_MAX_DEVICES];
+static int g_device_count = 0;
+
 void serial_register(const serial_ops_t *ops)
 {
     active = ops;
+}
+
+bool serial_add_device(const char *name, uint16_t port)
+{
+    if (!name || !name[0] || strlen(name) >= SERIAL_NAME_MAX || !port ||
+        g_device_count >= SERIAL_MAX_DEVICES)
+        return false;
+
+    for (int i = 0; i < g_device_count; i++)
+        if (g_devices[i].port == port || !strcmp(g_devices[i].name, name))
+            return false;
+
+    strncpy(g_devices[g_device_count].name, name, SERIAL_NAME_MAX - 1);
+    g_devices[g_device_count].port = port;
+    g_device_count++;
+    return true;
+}
+
+int serial_count(void)
+{
+    return g_device_count;
+}
+
+const char *serial_name(int id)
+{
+    return (id >= 0 && id < g_device_count) ? g_devices[id].name : NULL;
+}
+
+int serial_find(const char *name)
+{
+    for (int i = 0; i < g_device_count; i++)
+        if (!strcmp(g_devices[i].name, name))
+            return i;
+    return -1;
+}
+
+uint16_t serial_port(int id)
+{
+    return (id >= 0 && id < g_device_count) ? g_devices[id].port : 0;
 }
 
 bool serial_init(uint16_t port, uint32_t baud_rate)
@@ -14,6 +64,14 @@ bool serial_init(uint16_t port, uint32_t baud_rate)
         return false;
 
     return active->init(port, baud_rate);
+}
+
+const char *serial_irq_enable(uint16_t port)
+{
+    if (!active || !active->irq_enable)
+        return NULL;
+
+    return active->irq_enable(port);
 }
 
 bool serial_is_ready(uint16_t port)

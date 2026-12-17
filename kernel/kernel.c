@@ -73,6 +73,8 @@ void kmain(uint64_t mb2_addr)
     uart16550_driver_init();
     if (serial_init(1, 115200))
         serial_write_string(1, "[serial] ready\n");
+    for (uint16_t port = 2; port <= 4; port++)
+        serial_init(port, 115200);
 
 #if defined(__x86_64__) || defined(__i386__)
     /* после serial: старые записи банков MCA сначала пишутся в лог */
@@ -238,6 +240,22 @@ void kmain(uint64_t mb2_addr)
     else
     {
         serial_banner("[ide] IRQ14 mode failed -> polling\n");
+    }
+
+    /* COM-порты на IRQ3/IRQ4 — тоже до sti */
+    for (uint16_t port = 1; port <= 4; port++)
+    {
+        if (!serial_is_ready(port))
+            continue;
+
+        unsigned irq = (port & 1) ? 4 : 3;
+        const char *route = serial_irq_enable(port);
+        char buf[64];
+        if (route)
+            kformat(buf, sizeof(buf), "[serial] COM%u: IRQ%u mode enabled (%s)\n", (unsigned)port, irq, route);
+        else
+            kformat(buf, sizeof(buf), "[serial] COM%u: polling\n", (unsigned)port);
+        serial_banner(buf);
     }
 
     /* Разрешаем прерывания */

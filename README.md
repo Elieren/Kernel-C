@@ -110,6 +110,8 @@ The goal is not to create a fully functional OS, but to understand how its key m
 
 * [x] TLB shootdown: page-table changes are flushed on every core that has that address space loaded, via IPI `0x41` with acknowledgement; cores spinning with interrupts disabled service requests by polling.
 
+* [x] Serial ports as files: COM1..COM4 appear as `/dev/serial`, `serial2`..`serial4` if detected; non-blocking `read()`/`write()`, IRQ-driven receive.
+
 ## Iist of available commands:
 To view the list of available commands, use the "help" command.
 

@@ -16,6 +16,8 @@ extern void isr_lapic_timer(void);
 extern void isr_ipi_halt(void);
 extern void isr_ipi_tlb(void);
 extern void isr_ide(void);
+extern void isr_serial3(void);
+extern void isr_serial4(void);
 
 /* Установка записи IDT для 64-bit handler */
 void idt_set_gate(uint16_t num, void (*handler)(), uint16_t sel, uint8_t flags)
@@ -87,6 +89,8 @@ void idt_install(void)
     /* IRQ handlers (timer, keyboard) и системный вызов (DPL=3 -> 0xEE) */
     idt_set_gate(TIMER, isr32, KERNEL_CODE_SEL, IDT_GATE_INT);
     idt_set_gate(KEYBOARD, isr33, KERNEL_CODE_SEL, IDT_GATE_INT);
+    idt_set_gate(SERIAL_IRQ3, isr_serial3, KERNEL_CODE_SEL, IDT_GATE_INT);
+    idt_set_gate(SERIAL_IRQ4, isr_serial4, KERNEL_CODE_SEL, IDT_GATE_INT);
     idt_set_gate(MOUSE, isr44, KERNEL_CODE_SEL, IDT_GATE_INT);
     idt_set_gate(IDE_PRIMARY, isr_ide, KERNEL_CODE_SEL, IDT_GATE_INT);
     idt_set_gate(INTERRUPT, isr80, KERNEL_CODE_SEL, IDT_GATE_SYSCALL);

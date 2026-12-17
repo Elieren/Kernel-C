@@ -11,8 +11,19 @@ void _start(int argc, char **argv)
 
     char buf[512];
     long n;
-    while ((n = sys_read(fd, buf, sizeof(buf))) > 0)
-        sys_write(1, buf, n);
+    for (;;)
+    {
+        n = sys_read(fd, buf, sizeof(buf));
+        if (n == VFS_ERR_BUSY) /* данных пока нет */
+        {
+            asm volatile("pause");
+            continue;
+        }
+        if (n <= 0)
+            break;
+        if (sys_write_all(1, buf, n))
+            die("cat: write error", "", "");
+    }
     sys_close(fd);
 
     if (n < 0)
