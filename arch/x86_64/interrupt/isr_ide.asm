@@ -1,17 +1,19 @@
-; isr_ide.asm — 64-bit версия для прерывания IDE (IRQ14)
+; isr_ide.asm — 64-bit версия для прерывания IDE (IRQ14).
+; Кадр как у isr_lapic_timer.asm: если IRQ разбудил ждущую задачу, переключаемся
+; на неё сразу, не дожидаясь тика.
 [BITS 64]
 %include "arch/x86_64/interrupt/swapgs.inc"
 
 global isr_ide
 extern ide_irq_handler
+extern schedule_from_isr
 
 isr_ide:
     SWAPGS_IF_USER 8
-    ; сохраняем регистры
     push rax
-    push rbx
     push rcx
     push rdx
+    push rbx
     push rbp
     push rsi
     push rdi
@@ -24,10 +26,22 @@ isr_ide:
     push r14
     push r15
 
-    ; вызываем C-обработчик
-    call ide_irq_handler
+    push qword 0            ; err_code
+    push qword 0x2E         ; int_no = IDE_PRIMARY
 
-    ; восстанавливаем регистры
+    call ide_irq_handler    ; EOI внутри; eax != 0 — есть кого запустить
+    test eax, eax
+    jz .restore
+
+    sub rsp, 16
+    lea rdi, [rsp + 16]     ; frame pointer
+    mov rsi, rsp            ; &out_slot
+    call schedule_from_isr
+    mov rsp, [rsp]          ; переключаемся на новый кадр
+
+.restore:
+    add rsp, 16             ; убрать int_no/err_code
+
     pop r15
     pop r14
     pop r13
@@ -39,9 +53,9 @@ isr_ide:
     pop rdi
     pop rsi
     pop rbp
+    pop rbx
     pop rdx
     pop rcx
-    pop rbx
     pop rax
 
     SWAPGS_IF_USER 8

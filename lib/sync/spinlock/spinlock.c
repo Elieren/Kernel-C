@@ -93,8 +93,9 @@ int spin_trylock_irqsave(spinlock_t *l, unsigned long *flags)
     return 1;
 }
 
-/* Big Kernel Lock для подсистем, написанных однопроцессорными (консоль, VFS,
- * драйверы). Не рекурсивный: повторный захват на том же CPU зациклится. */
+/* Big Kernel Lock для подсистем, написанных однопроцессорными (консоль,
+ * драйверы; ФС под ним нет, см. fs/fsd/). Не рекурсивный: повторный захват
+ * на том же CPU зациклится. */
 static spinlock_t g_bkl = SPINLOCK_INIT;
 
 void bkl_lock(void)

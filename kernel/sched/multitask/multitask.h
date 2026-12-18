@@ -44,7 +44,18 @@ typedef struct task
 
     int cpu;     /* на каком ядре задача исполняется (-1 = нигде) */
     int in_ring; /* 1 — задача входит в общее кольцо готовых задач */
+
+    uint32_t kctl;      /* TASK_KCTL_*, только атомарно */
+    uint8_t unkillable; /* системная задача: task_stop() её не трогает */
+    uint8_t background; /* служебная задача: уступает остальным */
+    uint8_t bg_skips;   /* сколько раз background-задачу пропустили в pick_next */
+    uint8_t woken;      /* только что разбужена: планировщик берёт её вне очереди */
 } task_t;
+
+/* task_t.kctl: kill против syscall'а, который может заснуть в ядре */
+#define TASK_KCTL_BUSY 1u /* задача в таком syscall'е: kill откладывается */
+#define TASK_KCTL_KILL 2u /* kill отложен до выхода из syscall'а */
+#define TASK_KCTL_DEAD 4u /* kill начат: в такой syscall входить нельзя */
 
 typedef struct task_info
 {
@@ -55,7 +66,7 @@ typedef struct task_info
 
 void scheduler_init(void);
 /* теперь вместо pid передаём stack_size (0 = дефолт) */
-void task_create(void (*entry)(void), size_t stack_size, const char *name);
+task_t *task_create(void (*entry)(void), size_t stack_size, const char *name);
 int task_list(task_info_t *buf, size_t max);
 int task_stop(int pid);
 void reap_zombies(void);
@@ -63,6 +74,18 @@ void schedule_from_isr(uint64_t *regs, uint64_t **out_regs_ptr);
 
 task_t *get_current_task(void);
 void task_exit(int exit_code);
+
+/* Усыпить текущую задачу, если cond(arg) ложно. Пробуждения не теряются, но
+ * бывают ложные: звать в цикле. Не под спинлоком и не под BKL. */
+void task_sleep_unless(int (*cond)(void *arg), void *arg);
+/* Разбудить спящую задачу (1 - спала). Без локов, можно из прерывания */
+int task_wake(task_t *t);
+/* Ожидание служебной задачи: уступить готовым задачам, иначе halt() */
+void task_background_wait(void);
+
+/* Границы syscall'а, который может заснуть: kill откладывается до _end() */
+void task_kill_defer_begin(void);
+void task_kill_defer_end(void);
 
 /* regions — права сегментов user_mem (W^X); при 0 user_mem остаётся у вызывающего */
 uint64_t utask_create(void (*entry)(void),

@@ -5,24 +5,24 @@
 
 #include "fs.h"
 #include "lib/string/string.h"
-#include "lib/sync/spinlock/spinlock.h"
+#include "fs/fsd/fsd.h"
 #include "kernel/time/clock/clock.h"
-#include "kernel/sched/multitask/multitask.h"
 #include "kernel/panic/panic.h"
-#include <asm/cpu.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stddef.h>
 
-/* Состояние драйвера глобальное (nodes[], кэш FAT, g_partition_lba), поэтому
- * параллельные вызовы на разных ядрах недопустимы: все публичные fs_*
- * сериализуются g_fs_lock. Внутренние __fs_* лок не берут (лок не рекурсивный). */
-static spinlock_t g_fs_lock = SPINLOCK_INIT;
+/* Состояние драйвера глобальное (nodes[], кэш FAT, g_partition_lba) и принадлежит
+ * fsd: локов нет, публичные fs_* зовутся только из fs_call() (или до старта fsd).
+ * fs_sync() делегирует сам, fs_release() атомарен. */
+#define FS_ENTER()                                     \
+    do                                                 \
+    {                                                  \
+        if (!fsd_owns_fs())                            \
+            panic("FS_CALL_OUTSIDE_FSD", true, false); \
+    } while (0)
 
-#define FS_LOCK() unsigned long __fs_fl = spin_lock_irqsave(&g_fs_lock)
-#define FS_UNLOCK() spin_unlock_irqrestore(&g_fs_lock, __fs_fl)
-
-/* Реализации без лока */
+/* Реализации */
 static int __fs_sync(void);
 static int __fs_format(ide_disk_t *disk);
 static int __fs_format_mbr(ide_disk_t *disk, uint32_t partition_start_lba);
@@ -495,43 +495,44 @@ static int is_valid_sfn_char(unsigned char c)
     }
 }
 
-/* name/ext -> 11-байтное короткое имя FAT: обрезка до 8.3, строго верхний регистр (по спецификации FAT),
-   недопустимые символы -> '_'. NTRes всегда 0 — регистр не запоминается, младшего/строчного отображения нет. */
-static void make_short_name(const char *name, const char *ext, uint8_t out11[11], uint8_t *nt_res_out)
+/* name/ext -> 11-байтное короткое имя FAT, строго верхний регистр (по спецификации FAT). NTRes всегда 0.
+   Длинных имён нет: имя либо ложится в 8.3 как есть, либо FS_ERR_BAD_NAME. Обрезка склеивала разные
+   файлы в один (verylongname1/2 -> VERYLONG). */
+static int make_short_name(const char *name, const char *ext, uint8_t out11[11], uint8_t *nt_res_out)
 {
     for (int i = 0; i < 11; ++i)
         out11[i] = ' ';
 
     size_t nlen = name ? strlen(name) : 0;
-    if (nlen > 8)
-        nlen = 8;
+    size_t elen = ext ? strlen(ext) : 0;
+    if (nlen == 0 || nlen > 8 || elen > 3)
+        return FS_ERR_BAD_NAME;
+
     for (size_t i = 0; i < nlen; ++i)
     {
         unsigned char c = (unsigned char)name[i];
         if (c >= 'a' && c <= 'z')
             c = (unsigned char)(c - 'a' + 'A');
         if (!is_valid_sfn_char(c))
-            c = '_';
+            return FS_ERR_BAD_NAME;
         out11[i] = c;
     }
     if (out11[0] == 0xE5) /* зарезервированное правило спецификации FAT */
         out11[0] = 0x05;
 
-    size_t elen = ext ? strlen(ext) : 0;
-    if (elen > 3)
-        elen = 3;
     for (size_t i = 0; i < elen; ++i)
     {
         unsigned char c = (unsigned char)ext[i];
         if (c >= 'a' && c <= 'z')
             c = (unsigned char)(c - 'a' + 'A');
         if (!is_valid_sfn_char(c))
-            c = '_';
+            return FS_ERR_BAD_NAME;
         out11[8 + i] = c;
     }
 
     if (nt_res_out)
         *nt_res_out = 0;
+    return FS_OK;
 }
 
 /* Обратное преобразование: короткое имя -> name/ext, пробелы справа обрезаются.
@@ -770,6 +771,32 @@ static int to_idx(int id)
     return (id >= 0 && idx < FS_MAX_ENTRIES && node_gen[idx] == id >> 16) ? idx : -1;
 }
 
+/* Вытеснение из кэша nodes[] (алгоритм «часы»): не трогаем файл с писателем,
+ * каталог с потомками и keep. Id вытесненной записи становится недействительным. */
+static int node_evict(int16_t keep)
+{
+    static uint8_t has_child[FS_MAX_ENTRIES];
+    static int hand = ENTRY_START_IDX;
+
+    memset(has_child, 0, sizeof(has_child));
+    for (int i = ENTRY_START_IDX; i < FS_MAX_ENTRIES; ++i)
+        if (nodes[i].used && nodes[i].parent >= 0)
+            has_child[nodes[i].parent] = 1;
+
+    for (int n = 0; n < FS_MAX_ENTRIES; ++n)
+    {
+        int i = hand;
+        hand = hand + 1 < FS_MAX_ENTRIES ? hand + 1 : ENTRY_START_IDX;
+        if (i < ENTRY_START_IDX || !nodes[i].used || i == keep || has_child[i] ||
+            nodes[i].writer_pid != FS_NO_WRITER)
+            continue;
+        nodes[i].used = 0;
+        node_gen[i] = (node_gen[i] + 1) & 0x7FFF;
+        return i;
+    }
+    return -1;
+}
+
 static int find_or_alloc_node(int16_t parent, uint16_t parent_dir_cluster, uint16_t dir_slot,
                               uint8_t is_dir, uint16_t start_cluster, uint32_t size)
 {
@@ -784,21 +811,23 @@ static int find_or_alloc_node(int16_t parent, uint16_t parent_dir_cluster, uint1
             return i;
         }
     }
-    for (int i = ENTRY_START_IDX; i < FS_MAX_ENTRIES; ++i)
+    int i = ENTRY_START_IDX;
+    while (i < FS_MAX_ENTRIES && nodes[i].used)
+        ++i;
+    if (i >= FS_MAX_ENTRIES)
+        i = node_evict(parent);
+    if (i >= 0)
     {
-        if (!nodes[i].used)
-        {
-            node_gen[i] = (node_gen[i] + 1) & 0x7FFF;
-            nodes[i].writer_pid = FS_NO_WRITER;
-            nodes[i].used = 1;
-            nodes[i].is_dir = is_dir;
-            nodes[i].parent = parent;
-            nodes[i].parent_dir_cluster = parent_dir_cluster;
-            nodes[i].dir_slot = dir_slot;
-            nodes[i].start_cluster = start_cluster;
-            nodes[i].size = size;
-            return i;
-        }
+        node_gen[i] = (node_gen[i] + 1) & 0x7FFF;
+        nodes[i].writer_pid = FS_NO_WRITER;
+        nodes[i].used = 1;
+        nodes[i].is_dir = is_dir;
+        nodes[i].parent = parent;
+        nodes[i].parent_dir_cluster = parent_dir_cluster;
+        nodes[i].dir_slot = dir_slot;
+        nodes[i].start_cluster = start_cluster;
+        nodes[i].size = size;
+        return i;
     }
     return FS_ERR_NO_SPACE;
 }
@@ -808,7 +837,7 @@ static int find_or_alloc_node(int16_t parent, uint16_t parent_dir_cluster, uint1
 static int node_busy(int idx)
 {
     int owner = nodes[idx].writer_pid;
-    return owner != FS_NO_WRITER && owner != get_current_task()->pid;
+    return owner != FS_NO_WRITER && owner != fsd_caller_pid();
 }
 
 /* Занять файл за текущей задачей до её завершения. Ядро (pid 0) не занимает. */
@@ -819,7 +848,7 @@ static int node_claim(int idx)
     if (node_busy(idx))
         return FS_ERR_BUSY;
 
-    int pid = get_current_task()->pid;
+    int pid = fsd_caller_pid();
     if (pid > 0)
         nodes[idx].writer_pid = pid;
     return FS_OK;
@@ -828,6 +857,8 @@ static int node_claim(int idx)
 /* Низкоуровневая запись — только с первого кластера известного файла */
 static int claim_by_cluster(uint16_t first_cluster)
 {
+    if (first_cluster < 2) /* 0 — пустой файл */
+        return FS_ERR_INVALID_ARG;
     for (int i = ENTRY_START_IDX; i < FS_MAX_ENTRIES; ++i)
         if (nodes[i].used && !nodes[i].is_dir && nodes[i].start_cluster == first_cluster)
             return node_claim(i);
@@ -1192,7 +1223,8 @@ static int __fs_mkdir(const char *name, int parent)
 
     uint8_t target[11];
     uint8_t nt_res;
-    make_short_name(name, "", target, &nt_res);
+    if (make_short_name(name, "", target, &nt_res) != FS_OK)
+        return FS_ERR_BAD_NAME;
 
     uint32_t free_slot;
     int rc = dir_find_free_slot(pdc, &free_slot);
@@ -1312,39 +1344,34 @@ static int __fs_create_file(const char *name, const char *ext, int parent, uint1
 
     uint8_t target[11];
     uint8_t nt_res;
-    make_short_name(name, ext_cmp, target, &nt_res);
+    if (make_short_name(name, ext_cmp, target, &nt_res) != FS_OK)
+        return FS_ERR_BAD_NAME;
 
     uint32_t free_slot;
     int rc = dir_find_free_slot(pdc, &free_slot);
     if (rc != FS_OK)
         return rc;
 
-    uint16_t c = alloc_cluster();
-    if (c == FAT_NO_CLUSTER)
-        return FS_ERR_NO_FAT_SPACE;
-
+    /* Пустой файл без цепочки (fst_clus_lo = 0) */
     fat_dirent_t entry;
     memset(&entry, 0, sizeof(entry));
     memcpy(entry.name, target, 11);
     entry.attr = ATTR_ARCHIVE;
     entry.nt_res = nt_res;
-    entry.fst_clus_lo = c;
+    entry.fst_clus_lo = 0;
     entry.file_size = 0;
     entry.crt_date = entry.wrt_date = FS_DEFAULT_DATE;
     entry.crt_time = entry.wrt_time = FS_DEFAULT_TIME;
     rc = dirent_write(pdc, free_slot, &entry);
     if (rc != FS_OK)
-    {
-        fat_table[c] = FAT_FREE;
         return rc;
-    }
 
-    int idx = find_or_alloc_node((int16_t)parent, pdc, (uint16_t)free_slot, 0, c, 0);
+    int idx = find_or_alloc_node((int16_t)parent, pdc, (uint16_t)free_slot, 0, 0, 0);
     if (idx < 0)
         return idx;
 
     if (out_cluster)
-        *out_cluster = c;
+        *out_cluster = 0;
 
     __fs_sync();
     return idx;
@@ -1463,7 +1490,8 @@ static int __fs_find_in_dir(const char *name, const char *ext, int parent, fs_en
 
     uint8_t target[11];
     uint8_t nt_res;
-    make_short_name(name, ext ? ext : "", target, &nt_res);
+    if (make_short_name(name, ext ? ext : "", target, &nt_res) != FS_OK)
+        return FS_ERR_NOT_FOUND; /* в 8.3 не помещается: такой записи быть не может */
 
     uint32_t slot = 0;
     fat_dirent_t de;
@@ -1678,15 +1706,26 @@ static int __fs_write_file_in_dir(const char *name, const char *ext, int parent,
         return FS_ERR_NOT_DIR;
 
     int idx = __fs_find_in_dir(name, ext, parent, NULL);
-    uint16_t cluster;
+    uint16_t cluster = 0; /* 0 — пустой файл */
 
     if (idx < 0)
     {
-        int cidx = __fs_create_file(name, ext, parent, &cluster);
+        if (size > 0)
+        {
+            cluster = alloc_cluster();
+            if (cluster == FAT_NO_CLUSTER)
+                return FS_ERR_NO_FAT_SPACE;
+        }
+
+        int cidx = __fs_create_file(name, ext, parent, NULL);
         if (cidx < 0)
+        {
+            free_cluster_chain(cluster);
             return cidx;
+        }
         idx = cidx;
         node_claim(idx); /* новый файл ещё никем не занят */
+        nodes[idx].start_cluster = cluster;
     }
     else
     {
@@ -1704,16 +1743,17 @@ static int __fs_write_file_in_dir(const char *name, const char *ext, int parent,
         if (size > (size_t)room * g_bytes_per_cluster)
             return FS_ERR_NO_FAT_SPACE; /* не поместится: старые данные не тронуты */
 
-        cluster = alloc_cluster();
-        if (cluster == FAT_NO_CLUSTER)
-            return FS_ERR_NO_FAT_SPACE; /* места нет, старые данные не тронуты */
+        if (size > 0)
+        {
+            cluster = alloc_cluster();
+            if (cluster == FAT_NO_CLUSTER)
+                return FS_ERR_NO_FAT_SPACE; /* места нет, старые данные не тронуты */
+        }
 
         if (old)
             free_cluster_chain(old);
 
         nodes[idx].start_cluster = cluster;
-        fat_table[cluster] = FAT_EOF;
-        fat_dirty = 1;
     }
 
     int written = 0;
@@ -1722,11 +1762,6 @@ static int __fs_write_file_in_dir(const char *name, const char *ext, int parent,
         written = __fs_write(cluster, data, size);
         if (written < 0)
             return written;
-    }
-    else
-    {
-        fat_table[cluster] = FAT_EOF;
-        fat_dirty = 1;
     }
 
     nodes[idx].size = (uint32_t)written;
@@ -1883,10 +1918,17 @@ static int is_file(int idx)
     return fs_initialized && idx > 0 && nodes[idx].used && !nodes[idx].is_dir;
 }
 
-/* Привести цепочку к размеру bytes (минимум один кластер); сокращение не падает */
+/* Привести цепочку к размеру bytes (для 0 цепочки нет); сокращение не падает */
 static int chain_resize(int idx, uint32_t bytes)
 {
-    uint32_t need = bytes ? (bytes - 1) / g_bytes_per_cluster + 1 : 1;
+    if (bytes == 0)
+    {
+        free_cluster_chain(nodes[idx].start_cluster);
+        nodes[idx].start_cluster = 0;
+        return FS_OK;
+    }
+
+    uint32_t need = (bytes - 1) / g_bytes_per_cluster + 1;
     uint16_t cur = nodes[idx].start_cluster;
 
     if (!cur) /* кластера ещё нет */
@@ -2058,7 +2100,7 @@ static int __fs_claim(int idx)
     if (!is_file(idx))
         return FS_ERR_NOT_FOUND;
 
-    int mine = nodes[idx].writer_pid == get_current_task()->pid;
+    int mine = nodes[idx].writer_pid == fsd_caller_pid();
     int rc = node_claim(idx);
     if (rc == FS_OK)
         nodes[idx].writers = mine ? nodes[idx].writers + 1 : 1;
@@ -2068,7 +2110,7 @@ static int __fs_claim(int idx)
 /* Снять одно занятие; файл свободен после последнего */
 static void __fs_unclaim(int idx)
 {
-    if (is_file(idx) && nodes[idx].writer_pid == get_current_task()->pid && --nodes[idx].writers == 0)
+    if (is_file(idx) && nodes[idx].writer_pid == fsd_caller_pid() && --nodes[idx].writers == 0)
         nodes[idx].writer_pid = FS_NO_WRITER;
 }
 
@@ -2109,205 +2151,157 @@ void fs_release(int pid)
     }
 }
 
-/* SMP-обёртки: берут g_fs_lock и вызывают __-версии */
+/* Публичные обёртки: проверка контекста, id <-> idx */
+static long sync_job(void *unused)
+{
+    (void)unused;
+    return __fs_sync();
+}
+
 int fs_sync(void)
 {
-    /* из panic() g_fs_lock может держать прерванный код: ждём ограниченно, без лока не пишем */
+    /* из panic() спать нельзя */
     if (is_panic)
-    {
-        unsigned long fl;
-        for (uint32_t spins = 0; spins < 10000000u; spins++)
-        {
-            if (spin_trylock_irqsave(&g_fs_lock, &fl))
-            {
-                int r = __fs_sync();
-                spin_unlock_irqrestore(&g_fs_lock, fl);
-                return r;
-            }
-            cpu_relax();
-        }
-        return FS_ERR_BUSY;
-    }
+        return (int)fsd_call_panic(sync_job, NULL, FS_ERR_BUSY);
+    if (fsd_quiesced())
+        return FS_OK; /* сброшено в fs_shutdown() */
+    return (int)fs_call(sync_job, NULL);
+}
 
-    FS_LOCK();
-    int __r = __fs_sync();
-    FS_UNLOCK();
-    return __r;
+int fs_shutdown(void)
+{
+    return (int)fsd_quiesce(sync_job, NULL);
 }
 
 int fs_format(ide_disk_t *disk)
 {
-    FS_LOCK();
-    int __r = __fs_format(disk);
-    FS_UNLOCK();
-    return __r;
+    FS_ENTER();
+    return __fs_format(disk);
 }
 
 int fs_format_mbr(ide_disk_t *disk, uint32_t partition_start_lba)
 {
-    FS_LOCK();
-    int __r = __fs_format_mbr(disk, partition_start_lba);
-    FS_UNLOCK();
-    return __r;
+    FS_ENTER();
+    return __fs_format_mbr(disk, partition_start_lba);
 }
 
 int fs_init(ide_disk_t *disk)
 {
-    FS_LOCK();
-    int __r = __fs_init(disk);
-    FS_UNLOCK();
-    return __r;
+    FS_ENTER();
+    return __fs_init(disk);
 }
 
 int fs_mkdir(const char *name, int parent)
 {
-    FS_LOCK();
-    int __r = to_id(__fs_mkdir(name, to_idx(parent)));
-    FS_UNLOCK();
-    return __r;
+    FS_ENTER();
+    return to_id(__fs_mkdir(name, to_idx(parent)));
 }
 
 int fs_rmdir(int dir_idx)
 {
-    FS_LOCK();
-    int __r = __fs_rmdir(to_idx(dir_idx));
-    FS_UNLOCK();
-    return __r;
+    FS_ENTER();
+    return __fs_rmdir(to_idx(dir_idx));
 }
 
 int fs_create_file(const char *name, const char *ext, int parent, uint16_t *out_cluster)
 {
-    FS_LOCK();
-    int __r = to_id(__fs_create_file(name, ext, to_idx(parent), out_cluster));
-    FS_UNLOCK();
-    return __r;
+    FS_ENTER();
+    return to_id(__fs_create_file(name, ext, to_idx(parent), out_cluster));
 }
 
 int fs_remove_entry(int idx)
 {
-    FS_LOCK();
-    int __r = __fs_remove_entry(to_idx(idx));
-    FS_UNLOCK();
-    return __r;
+    FS_ENTER();
+    return __fs_remove_entry(to_idx(idx));
 }
 
 int fs_find_in_dir(const char *name, const char *ext, int parent, fs_entry_t *out)
 {
-    FS_LOCK();
-    int __r = to_id(__fs_find_in_dir(name, ext, to_idx(parent), out));
-    FS_UNLOCK();
-    return __r;
+    FS_ENTER();
+    return to_id(__fs_find_in_dir(name, ext, to_idx(parent), out));
 }
 
 int fs_get_all_in_dir(fs_entry_t *out_files, int max_files, int parent)
 {
-    FS_LOCK();
-    int __r = __fs_get_all_in_dir(out_files, max_files, to_idx(parent));
-    FS_UNLOCK();
-    return __r;
+    FS_ENTER();
+    return __fs_get_all_in_dir(out_files, max_files, to_idx(parent));
 }
 
 int fs_read(uint16_t first_cluster, void *buf, size_t size)
 {
-    FS_LOCK();
-    int __r = __fs_read(first_cluster, buf, size);
-    FS_UNLOCK();
-    return __r;
+    FS_ENTER();
+    return __fs_read(first_cluster, buf, size);
 }
 
 int fs_write(uint16_t first_cluster, const void *buf, size_t size)
 {
-    FS_LOCK();
-    int __r = claim_by_cluster(first_cluster);
-    if (__r == FS_OK)
-        __r = __fs_write(first_cluster, buf, size);
-    FS_UNLOCK();
-    return __r;
+    FS_ENTER();
+    int rc = claim_by_cluster(first_cluster);
+    return rc == FS_OK ? __fs_write(first_cluster, buf, size) : rc;
 }
 
 int fs_write_file_in_dir(const char *name, const char *ext, int parent, const void *data, size_t size)
 {
-    FS_LOCK();
-    int __r = __fs_write_file_in_dir(name, ext, to_idx(parent), data, size);
-    FS_UNLOCK();
-    return __r;
+    FS_ENTER();
+    return __fs_write_file_in_dir(name, ext, to_idx(parent), data, size);
 }
 
 int fs_read_file_in_dir(const char *name, const char *ext, int parent, void *buf, size_t bufsize, size_t *out_size)
 {
-    FS_LOCK();
-    int __r = __fs_read_file_in_dir(name, ext, to_idx(parent), buf, bufsize, out_size);
-    FS_UNLOCK();
-    return __r;
+    FS_ENTER();
+    return __fs_read_file_in_dir(name, ext, to_idx(parent), buf, bufsize, out_size);
 }
 
 int fs_get_parent_idx(int idx)
 {
-    FS_LOCK();
-    int __r = to_id(__fs_get_parent_idx(to_idx(idx)));
-    FS_UNLOCK();
-    return __r;
+    FS_ENTER();
+    return to_id(__fs_get_parent_idx(to_idx(idx)));
 }
 
 int fs_build_path(int idx, char *buf, size_t size)
 {
-    FS_LOCK();
-    int __r = __fs_build_path(to_idx(idx), buf, size);
-    FS_UNLOCK();
-    return __r;
+    FS_ENTER();
+    return __fs_build_path(to_idx(idx), buf, size);
 }
 
 long fs_size(int id)
 {
-    FS_LOCK();
-    long __r = __fs_size(to_idx(id));
-    FS_UNLOCK();
-    return __r;
+    FS_ENTER();
+    return __fs_size(to_idx(id));
 }
 
 long fs_read_at(int id, uint32_t off, void *buf, size_t n)
 {
-    FS_LOCK();
-    long __r = __fs_read_at(to_idx(id), off, buf, n);
-    FS_UNLOCK();
-    return __r;
+    FS_ENTER();
+    return __fs_read_at(to_idx(id), off, buf, n);
 }
 
 long fs_write_at(int id, uint32_t off, const void *buf, size_t n)
 {
-    FS_LOCK();
-    long __r = __fs_write_at(to_idx(id), off, buf, n);
-    FS_UNLOCK();
-    return __r;
+    FS_ENTER();
+    return __fs_write_at(to_idx(id), off, buf, n);
 }
 
 int fs_truncate(int id)
 {
-    FS_LOCK();
-    int __r = __fs_truncate(to_idx(id));
-    FS_UNLOCK();
-    return __r;
+    FS_ENTER();
+    return __fs_truncate(to_idx(id));
 }
 
 int fs_claim(int id)
 {
-    FS_LOCK();
-    int __r = __fs_claim(to_idx(id));
-    FS_UNLOCK();
-    return __r;
+    FS_ENTER();
+    return __fs_claim(to_idx(id));
 }
 
 void fs_unclaim(int id)
 {
-    FS_LOCK();
+    FS_ENTER();
     __fs_unclaim(to_idx(id));
-    FS_UNLOCK();
 }
 
 int fs_readdir(int dir_id, uint32_t *slot, fs_entry_t *out)
 {
-    FS_LOCK();
-    int __r = __fs_readdir(to_idx(dir_id), slot, out);
-    FS_UNLOCK();
-    return __r;
+    FS_ENTER();
+    return __fs_readdir(to_idx(dir_id), slot, out);
 }

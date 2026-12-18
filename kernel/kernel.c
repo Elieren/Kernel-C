@@ -227,9 +227,7 @@ void kmain(uint64_t mb2_addr)
         smp_dump_to_serial();
     }
 
-    tasks_init();
-
-    /* Диск на IRQ14 — строго перед sti */
+    /* Диск на IRQ14 — до первых задач и до sti */
     if (ide_irq_enable(IDE_CHANNEL_PRIMARY) == IDE_OK)
     {
         char buf[80];
@@ -257,6 +255,8 @@ void kmain(uint64_t mb2_addr)
             kformat(buf, sizeof(buf), "[serial] COM%u: polling\n", (unsigned)port);
         serial_banner(buf);
     }
+
+    tasks_init();
 
     /* Разрешаем прерывания */
     local_irq_enable();

@@ -3,6 +3,7 @@
 # =============================================================================
 
 FS_C_SRCS := \
+	fs/fsd/fsd.c \
 	fs/vfs/vfs.c \
 	fs/vfs/fatfs.c \
 	fs/devfs/devfs.c \

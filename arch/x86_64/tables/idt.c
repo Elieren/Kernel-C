@@ -13,6 +13,7 @@ static struct idt_ptr idtp;
 /* Обработчики из isr_spurious.asm, isr_ipi.asm и isr_lapic_timer.asm */
 extern void isr_spurious(void);
 extern void isr_lapic_timer(void);
+extern void isr_yield(void);
 extern void isr_ipi_halt(void);
 extern void isr_ipi_tlb(void);
 extern void isr_ide(void);
@@ -97,6 +98,7 @@ void idt_install(void)
     idt_set_gate(LAPIC_TIMER_VECTOR, isr_lapic_timer, KERNEL_CODE_SEL, IDT_GATE_INT);
     idt_set_gate(LAPIC_IPI_TLB_SHOOTDOWN, isr_ipi_tlb, KERNEL_CODE_SEL, IDT_GATE_INT);
     idt_set_gate(LAPIC_IPI_HALT, isr_ipi_halt, KERNEL_CODE_SEL, IDT_GATE_INT);
+    idt_set_gate(SCHED_YIELD_VECTOR, isr_yield, KERNEL_CODE_SEL, IDT_GATE_INT);
 
     /* Spurious-вектор LAPIC (0xFF) приходит на любое ядро, включая AP, и без
      * шлюза даёт #GP.*/

@@ -6,6 +6,8 @@
 #include <asm/lapic.h>
 #include <asm/ioapic.h>
 #include <asm/idt.h>
+#include "kernel/sched/multitask/multitask.h"
+#include "kernel/time/timer.h"
 
 /* Небольшая задержка: четыре чтения ALTSTATUS (~100ns) */
 static inline void io_delay(uint16_t ctrl_port)
@@ -76,14 +78,22 @@ static volatile int g_ide_route = IDE_ROUTE_NONE;          /* нужен для 
 static uint32_t g_ide_gsi;                                 /* GSI входа IRQ14 */
 static volatile uint32_t g_ide_bound_apic = IDE_NOT_BOUND; /* APIC ID адресата */
 static volatile uint32_t g_ide_irq_count[2];               /* диагностика */
+static task_t *g_ide_waiter;                               /* задача, спящая до IRQ14 */
 
 static inline int ide_disk_irq_active(const ide_disk_t *disk)
 {
     return g_ide_irq_active[disk->channel & 1];
 }
 
-/* Вызывается из isr_ide.asm; без локов, не трогает планировщик */
-void ide_irq_handler(void)
+/* Без локов: из IRQ14 и из тика (на случай потерянного IRQ) */
+int ide_wake_waiter(void)
+{
+    task_t *t = __atomic_load_n(&g_ide_waiter, __ATOMIC_SEQ_CST);
+    return t ? task_wake(t) : 0;
+}
+
+/* Вызывается из isr_ide.asm; без локов */
+int ide_irq_handler(void)
 {
     /* STATUS (не ALTSTATUS) снимает INTRQ */
     (void)io_read8(IDE_BASE_PRIMARY + IDE_STATUS);
@@ -94,6 +104,8 @@ void ide_irq_handler(void)
         lapic_eoi(); /* EOI в LAPIC */
     else
         pic_send_eoi(IDE_IRQ_PRIMARY); /* EOI в PIC */
+
+    return ide_wake_waiter();
 }
 
 int ide_irq_enable(ide_channel_t channel)
@@ -201,7 +213,7 @@ static int ide_can_sleep(void)
     }
 }
 
-/* Спим до IRQ14 или тика; вытеснение запрещено: держим FS-лок и BKL */
+/* Спим до IRQ14 или тика, не отдавая ядро: загрузка (до fsd) и panic */
 static void ide_sleep_once(void)
 {
     unsigned long flags = save_flags();
@@ -213,9 +225,72 @@ static void ide_sleep_once(void)
     restore_flags(flags);
 }
 
+/* BSY снят: разобрать результат команды */
+static int ide_finish(ide_disk_t *disk, int what)
+{
+    uint8_t s = io_read8(disk->base_port + IDE_STATUS); /* снимает INTRQ */
+    if (s & (IDE_STATUS_ERR | IDE_STATUS_DF))
+    {
+        (void)io_read8(disk->base_port + IDE_ERROR);
+        return IDE_ERR_DEVICE;
+    }
+    if (what == IDE_WAIT_DRQ && !(s & IDE_STATUS_DRQ))
+        return IDE_ERR_DEVICE;
+    return IDE_OK;
+}
+
+static int ide_not_busy(void *arg)
+{
+    const ide_disk_t *disk = arg;
+    return !(io_read8(disk->ctrl_port + IDE_ALTSTATUS) & IDE_STATUS_BSY);
+}
+
+/* Быстрый диск отвечает за микросекунды: опрос дешевле сна */
+#define IDE_SPINS_BEFORE_SLEEP 256u
+
+static uint32_t ide_now_ms(void)
+{
+    return seconds * 1000u + tick_time;
+}
+
+/* Ожидание в обычной задаче (fsd): спим, ядро отдаём планировщику */
+static int ide_wait_task(ide_disk_t *disk, int what, uint32_t max_ms)
+{
+    io_delay(disk->ctrl_port);
+
+    for (uint32_t i = 0; i < IDE_SPINS_BEFORE_SLEEP; ++i)
+    {
+        if (ide_not_busy(disk))
+            return ide_finish(disk, what);
+        cpu_relax();
+    }
+
+    uint32_t start = ide_now_ms();
+    int rc = IDE_ERR_TIMEOUT;
+
+    __atomic_store_n(&g_ide_waiter, get_current_task(), __ATOMIC_SEQ_CST);
+    for (;;)
+    {
+        if (ide_not_busy(disk))
+        {
+            rc = ide_finish(disk, what);
+            break;
+        }
+        if ((int32_t)(ide_now_ms() - start) > (int32_t)max_ms)
+            break;
+        task_sleep_unless(ide_not_busy, disk);
+    }
+    __atomic_store_n(&g_ide_waiter, NULL, __ATOMIC_SEQ_CST);
+    return rc;
+}
+
 /* Дождаться завершения команды (what: IDE_WAIT_*), не дольше max_wakes пробуждений */
 static int ide_wait_complete(ide_disk_t *disk, int what, uint32_t max_wakes)
 {
+    /* IF=1 и вытеснение разрешено: можно спать как задача (max_wakes ~ мс) */
+    if (ide_disk_irq_active(disk) && (save_flags() & 0x200) && preempt_count() == 0)
+        return ide_wait_task(disk, what, max_wakes);
+
     if (!ide_disk_irq_active(disk) || !ide_can_sleep())
     {
         int rc = wait_bsy_clear(disk->base_port, disk->ctrl_port, IDE_TIMEOUT_LOOPS);
@@ -231,18 +306,8 @@ static int ide_wait_complete(ide_disk_t *disk, int what, uint32_t max_wakes)
 
     for (uint32_t wakes = 0;; ++wakes)
     {
-        if (!(io_read8(disk->ctrl_port + IDE_ALTSTATUS) & IDE_STATUS_BSY))
-        {
-            uint8_t s = io_read8(disk->base_port + IDE_STATUS); /* снимает INTRQ */
-            if (s & (IDE_STATUS_ERR | IDE_STATUS_DF))
-            {
-                (void)io_read8(disk->base_port + IDE_ERROR);
-                return IDE_ERR_DEVICE;
-            }
-            if (what == IDE_WAIT_DRQ && !(s & IDE_STATUS_DRQ))
-                return IDE_ERR_DEVICE;
-            return IDE_OK;
-        }
+        if (ide_not_busy(disk))
+            return ide_finish(disk, what);
 
         if (wakes >= max_wakes)
             return IDE_ERR_TIMEOUT;

@@ -1,13 +1,18 @@
-/* Backend VFS поверх fs/fat16. Дескриптор — это id записи и позиция. */
+/* Backend VFS поверх fs/fat16. Дескриптор — это id записи и позиция.
+ * Операция целиком (lookup и всё остальное) — один запрос к fsd, поэтому
+ * она атомарна относительно других операций ФС. */
 #include "vfs.h"
 #include "fs/fat16/fs.h"
+#include "fs/fsd/fsd.h"
 #include "lib/string/string.h"
+#include "mm/malloc/malloc.h"
 
 static int to_vfs_error(long rc)
 {
     switch (rc)
     {
     case FS_ERR_INVALID_ARG:
+    case FS_ERR_BAD_NAME:
         return VFS_ERR_INVAL;
     case FS_ERR_NOT_DIR:
         return VFS_ERR_NOTDIR;
@@ -90,7 +95,7 @@ static int lookup(const char *path, fs_entry_t *e, int *parent, char leaf[FS_NAM
     return id;
 }
 
-static int fat_open(vfs_file_t *f, const char *path, int flags)
+static int do_open(vfs_file_t *f, const char *path, int flags)
 {
     fs_entry_t e;
     char leaf[FS_NAME_MAX];
@@ -138,13 +143,13 @@ static int fat_open(vfs_file_t *f, const char *path, int flags)
     return VFS_OK;
 }
 
-static void fat_close(vfs_file_t *f)
+static void do_close(vfs_file_t *f)
 {
     if ((f->flags & O_ACCMODE) != O_RDONLY)
         fs_unclaim(f->node);
 }
 
-static long fat_read(vfs_file_t *f, void *buf, size_t size)
+static long do_read(vfs_file_t *f, void *buf, size_t size)
 {
     long n = fs_read_at(f->node, f->offset, buf, size);
     if (n < 0)
@@ -153,7 +158,7 @@ static long fat_read(vfs_file_t *f, void *buf, size_t size)
     return n;
 }
 
-static long fat_write(vfs_file_t *f, const void *buf, size_t size)
+static long do_write(vfs_file_t *f, const void *buf, size_t size)
 {
     if (f->flags & O_APPEND)
     {
@@ -170,7 +175,7 @@ static long fat_write(vfs_file_t *f, const void *buf, size_t size)
     return n;
 }
 
-static long fat_lseek(vfs_file_t *f, long offset, int whence)
+static long do_lseek(vfs_file_t *f, long offset, int whence)
 {
     long base = whence == SEEK_SET   ? 0
                 : whence == SEEK_CUR ? (long)f->offset
@@ -183,7 +188,7 @@ static long fat_lseek(vfs_file_t *f, long offset, int whence)
     return (long)f->offset;
 }
 
-static int fat_readdir(vfs_file_t *f, vfs_dirent_t *out)
+static int do_readdir(vfs_file_t *f, vfs_dirent_t *out)
 {
     fs_entry_t e;
     int rc = fs_readdir(f->node, &f->offset, &e);
@@ -201,7 +206,7 @@ static int fat_readdir(vfs_file_t *f, vfs_dirent_t *out)
     return 1;
 }
 
-static int fat_stat(const char *path, vfs_stat_t *out)
+static int do_stat(const char *path, vfs_stat_t *out)
 {
     fs_entry_t e;
     char leaf[FS_NAME_MAX];
@@ -215,7 +220,7 @@ static int fat_stat(const char *path, vfs_stat_t *out)
     return VFS_OK;
 }
 
-static int fat_mkdir(const char *path)
+static int do_mkdir(const char *path)
 {
     fs_entry_t e;
     char leaf[FS_NAME_MAX];
@@ -231,7 +236,7 @@ static int fat_mkdir(const char *path)
     return id < 0 ? to_vfs_error(id) : VFS_OK;
 }
 
-static int fat_unlink(const char *path)
+static int do_unlink(const char *path)
 {
     fs_entry_t e;
     char leaf[FS_NAME_MAX];
@@ -249,6 +254,128 @@ static int fat_unlink(const char *path)
     return rc == FS_OK ? VFS_OK : to_vfs_error(rc);
 }
 
+static void *do_load(const char *path, size_t *size)
+{
+    fs_entry_t e;
+    char leaf[FS_NAME_MAX];
+    int parent;
+    int id = lookup(path, &e, &parent, leaf);
+    if (id < 0 || e.is_dir || !e.size)
+        return NULL;
+
+    char *buf = malloc((size_t)e.size + 1);
+    if (!buf)
+        return NULL;
+    if (fs_read_at(id, 0, buf, e.size) != (long)e.size)
+    {
+        free(buf);
+        return NULL;
+    }
+
+    buf[e.size] = '\0';
+    if (size)
+        *size = e.size;
+    return buf;
+}
+
+/* ===== Делегирование в fsd ===== */
+
+/* Аргументы операции; лежат на стеке спящего вызывающего */
+struct fat_call
+{
+    vfs_file_t *f;
+    const char *path;
+    void *buf;
+    const void *data;
+    void *out;
+    size_t size;
+    long offset;
+    int arg;
+};
+
+/* name_job(): упаковка do_name() под fs_call_fn */
+#define JOB(name, body)             \
+    static long name##_job(void *p) \
+    {                               \
+        struct fat_call *c = p;     \
+        body;                       \
+    }
+
+JOB(open, return do_open(c->f, c->path, c->arg))
+JOB(close, do_close(c->f); return 0)
+JOB(read, return do_read(c->f, c->buf, c->size))
+JOB(write, return do_write(c->f, c->data, c->size))
+JOB(lseek, return do_lseek(c->f, c->offset, c->arg))
+JOB(readdir, return do_readdir(c->f, c->out))
+JOB(stat, return do_stat(c->path, c->out))
+JOB(mkdir, return do_mkdir(c->path))
+JOB(unlink, return do_unlink(c->path))
+JOB(load, return (long)do_load(c->path, c->out))
+
+static int fat_open(vfs_file_t *f, const char *path, int flags)
+{
+    struct fat_call c = {.f = f, .path = path, .arg = flags};
+    return (int)fs_call(open_job, &c);
+}
+
+static void fat_close(vfs_file_t *f)
+{
+    if ((f->flags & O_ACCMODE) == O_RDONLY)
+        return; /* занятости файла нет */
+    struct fat_call c = {.f = f};
+    fs_call(close_job, &c);
+}
+
+static long fat_read(vfs_file_t *f, void *buf, size_t size)
+{
+    struct fat_call c = {.f = f, .buf = buf, .size = size};
+    return fs_call(read_job, &c);
+}
+
+static long fat_write(vfs_file_t *f, const void *buf, size_t size)
+{
+    struct fat_call c = {.f = f, .data = buf, .size = size};
+    return fs_call(write_job, &c);
+}
+
+static long fat_lseek(vfs_file_t *f, long offset, int whence)
+{
+    if (whence != SEEK_END)
+        return do_lseek(f, offset, whence); /* состояние ФС не нужно */
+    struct fat_call c = {.f = f, .offset = offset, .arg = whence};
+    return fs_call(lseek_job, &c);
+}
+
+static int fat_readdir(vfs_file_t *f, vfs_dirent_t *out)
+{
+    struct fat_call c = {.f = f, .out = out};
+    return (int)fs_call(readdir_job, &c);
+}
+
+static int fat_stat(const char *path, vfs_stat_t *out)
+{
+    struct fat_call c = {.path = path, .out = out};
+    return (int)fs_call(stat_job, &c);
+}
+
+static int fat_mkdir(const char *path)
+{
+    struct fat_call c = {.path = path};
+    return (int)fs_call(mkdir_job, &c);
+}
+
+static int fat_unlink(const char *path)
+{
+    struct fat_call c = {.path = path};
+    return (int)fs_call(unlink_job, &c);
+}
+
+static void *fat_load(const char *path, size_t *size)
+{
+    struct fat_call c = {.path = path, .out = size};
+    return (void *)fs_call(load_job, &c);
+}
+
 const vfs_ops_t fatfs_ops = {
     .open = fat_open,
     .close = fat_close,
@@ -259,4 +386,5 @@ const vfs_ops_t fatfs_ops = {
     .stat = fat_stat,
     .mkdir = fat_mkdir,
     .unlink = fat_unlink,
+    .load = fat_load,
 };

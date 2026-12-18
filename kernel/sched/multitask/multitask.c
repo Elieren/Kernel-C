@@ -132,7 +132,7 @@ static void ring_insert(task_t *t)
 }
 
 /* Создаёт kernel-thread */
-void task_create(void (*entry)(void), size_t stack_size, const char *name)
+task_t *task_create(void (*entry)(void), size_t stack_size, const char *name)
 {
     unsigned long flags = spin_lock_irqsave(&g_sched_lock);
 
@@ -182,6 +182,33 @@ void task_create(void (*entry)(void), size_t stack_size, const char *name)
 
     ring_insert(t);
     spin_unlock_irqrestore(&g_sched_lock, flags);
+    return t;
+}
+
+/* background-задача получает каждый N-й выбор, пока есть другая работа */
+#define BACKGROUND_PERIOD 8
+
+void task_background_wait(void)
+{
+    int busy = 0;
+    unsigned long flags = spin_lock_irqsave(&g_sched_lock);
+    task_t *it = task_ring;
+    do
+    {
+        if (it->state == TASK_READY && it->pid != 0 && !it->background &&
+            (it->cpu < 0 || it->cpu == (int)cur_cpu())) /* вытесненная только что ещё числится за нами */
+        {
+            busy = 1;
+            break;
+        }
+        it = it->next;
+    } while (it != task_ring);
+    spin_unlock_irqrestore(&g_sched_lock, flags);
+
+    if (busy)
+        arch_sched_yield();
+    else
+        halt();
 }
 
 /* Выбор следующей READY задачи (round-robin), под g_sched_lock.
@@ -208,7 +235,18 @@ static task_t *pick_next(uint32_t cpu)
     }
     task_t *it;
 
-    /* проход 1: реальные задачи */
+    /* проход 0: разбуженные, вне очереди (один раз за пробуждение) */
+    it = start;
+    do
+    {
+        if (it->state == TASK_READY && it->pid != 0 && (it->cpu < 0 || it->cpu == (int)cpu) &&
+            __atomic_exchange_n(&it->woken, 0, __ATOMIC_ACQ_REL))
+            return it;
+        it = it->next;
+    } while (it != start);
+
+    /* проход 1: реальные задачи; background реже остальных */
+    task_t *bg = NULL;
     it = start;
     do
     {
@@ -217,10 +255,24 @@ static task_t *pick_next(uint32_t cpu)
         {
             /* пропускаем задачи, занятые другим ядром */
             if (it == cur || it->cpu < 0 || it->cpu == (int)cpu)
-                return it;
+            {
+                if (!it->background || ++it->bg_skips >= BACKGROUND_PERIOD)
+                {
+                    it->bg_skips = 0;
+                    return it;
+                }
+                if (!bg)
+                    bg = it;
+            }
         }
         it = it->next;
     } while (it != start);
+
+    if (bg)
+    {
+        bg->bg_skips = 0;
+        return bg;
+    }
 
     /* проход 2: остаёмся на idle */
     if (cur && (cur->state == TASK_RUNNING || cur->state == TASK_READY))
@@ -254,10 +306,11 @@ void schedule_from_isr(uint64_t *regs, uint64_t **out_regs_ptr)
 
     unsigned long flags = spin_lock_irqsave(&g_sched_lock);
 
-    /* мы уже на другом стеке: прежнюю задачу можно отдавать другим ядрам */
+    /* мы уже на другом стеке: прежнюю задачу можно отдавать другим ядрам
+     * (спящую тоже, иначе после task_wake() она осталась бы за этим ядром) */
     if (g_release_pending[cpu])
     {
-        if (g_release_pending[cpu]->state == TASK_READY)
+        if (g_release_pending[cpu]->state != TASK_ZOMBIE)
             g_release_pending[cpu]->cpu = -1;
         g_release_pending[cpu] = NULL;
     }
@@ -358,7 +411,9 @@ void schedule_from_isr(uint64_t *regs, uint64_t **out_regs_ptr)
     /* idle-задачи в кольцо не входят, поэтому им cpu не сбрасываем:
      * иначе другое ядро выберет чужой idle */
     /* освобождение отложено, см. g_release_pending */
-    if (cur != &init_task && cur->pid != 0 && cur->state == TASK_READY)
+    int cur_state = cur->state; /* task_wake() может сменить BLOCKED на READY */
+    if (cur != &init_task && cur->pid != 0 &&
+        (cur_state == TASK_READY || cur_state == TASK_BLOCKED))
         g_release_pending[cpu] = cur;
     if (cur != &init_task && cur->pid != 0)
         g_prev_task[cpu] = cur;
@@ -377,10 +432,83 @@ void schedule_from_isr(uint64_t *regs, uint64_t **out_regs_ptr)
 
 task_t *get_current_task(void)
 {
+    /* IF=0: задача не должна мигрировать между cur_cpu() и g_current_cpu[] */
+    unsigned long flags = save_flags();
+    local_irq_disable();
     uint32_t cpu = cur_cpu();
-    if (cpu < SMP_TASK_CPUS && g_current_cpu[cpu])
-        return g_current_cpu[cpu];
-    return &init_task;
+    task_t *t = (cpu < SMP_TASK_CPUS && g_current_cpu[cpu]) ? g_current_cpu[cpu] : &init_task;
+    restore_flags(flags);
+    return t;
+}
+
+/* ---------------- Сон/пробуждение -------------------- */
+
+static int state_cas(task_t *t, int from, int to)
+{
+    return __atomic_compare_exchange_n(&t->state, &from, to, false,
+                                       __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+}
+
+void task_sleep_unless(int (*cond)(void *arg), void *arg)
+{
+    unsigned long flags = save_flags();
+    local_irq_disable();
+
+    task_t *cur = get_current_task();
+    state_cas(cur, TASK_RUNNING, TASK_BLOCKED);
+    if (!cond(arg))
+        arch_sched_yield();
+
+    /* не уснули или разбужены ещё до переключения */
+    if (!state_cas(cur, TASK_BLOCKED, TASK_RUNNING))
+        state_cas(cur, TASK_READY, TASK_RUNNING);
+
+    restore_flags(flags);
+}
+
+int task_wake(task_t *t)
+{
+    if (!state_cas(t, TASK_BLOCKED, TASK_READY))
+        return 0;
+    __atomic_store_n(&t->woken, 1, __ATOMIC_RELEASE);
+    return 1;
+}
+
+/* ---------------- Отложенный kill -------------------- */
+
+/* 1 - можно убивать сейчас; 0 - задача в спящем syscall'е, kill отложен */
+static int task_claim_kill(task_t *t)
+{
+    uint32_t v = __atomic_load_n(&t->kctl, __ATOMIC_SEQ_CST);
+    for (;;)
+    {
+        uint32_t next = v | ((v & TASK_KCTL_BUSY) ? TASK_KCTL_KILL : TASK_KCTL_DEAD);
+        if (__atomic_compare_exchange_n(&t->kctl, &v, next, false,
+                                        __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+            return !(next & TASK_KCTL_BUSY);
+    }
+}
+
+void task_kill_defer_begin(void)
+{
+    uint32_t idle = 0;
+    if (__atomic_compare_exchange_n(&get_current_task()->kctl, &idle, TASK_KCTL_BUSY, false,
+                                    __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+        return;
+
+    /* уже убивают с другого ядра: в ФС не входим */
+    for (;;)
+    {
+        local_irq_enable();
+        halt();
+    }
+}
+
+void task_kill_defer_end(void)
+{
+    uint32_t v = __atomic_exchange_n(&get_current_task()->kctl, 0, __ATOMIC_SEQ_CST);
+    if (v & TASK_KCTL_KILL)
+        task_exit(-2);
 }
 
 static void add_to_zombie_list(task_t *t)
@@ -590,6 +718,12 @@ int task_stop(int pid)
         return -1;
     }
 
+    if (found->unkillable)
+    {
+        spin_unlock_irqrestore(&g_sched_lock, flags);
+        return -1;
+    }
+
     if (found == get_current_task())
     {
         found->state = TASK_ZOMBIE;
@@ -606,6 +740,13 @@ int task_stop(int pid)
     /* Зомби уже стоит в zombie_list — его освободит reap_zombies().
        Освободить здесь значило бы освободить дважды. */
     if (found->state == TASK_ZOMBIE)
+    {
+        spin_unlock_irqrestore(&g_sched_lock, flags);
+        return 0;
+    }
+
+    /* ждёт ответа ФС: стек и буферы нужны fsd, задача завершится сама */
+    if (!task_claim_kill(found))
     {
         spin_unlock_irqrestore(&g_sched_lock, flags);
         return 0;
@@ -834,6 +975,8 @@ void task_kill_foreground(void)
         {
             if (it->pid == fpid && it->state != TASK_ZOMBIE)
             {
+                if (!task_claim_kill(it))
+                    break; /* завершится на выходе из syscall'а */
                 it->exit_code = -2; /* SIGINT */
                 it->state = TASK_ZOMBIE;
                 add_to_zombie_list(it);
@@ -875,8 +1018,8 @@ void kill_all_tasks(void)
 
     do
     {
-        // Пропускаем init-задачу (PID 0)
-        if (it->pid != 0 && it != &init_task)
+        // Пропускаем init-задачу (PID 0) и fsd (нужен для fs_sync() при перезагрузке)
+        if (it->pid != 0 && it != &init_task && !it->unkillable)
         {
             // Помечаем как зомби
             it->state = TASK_ZOMBIE;

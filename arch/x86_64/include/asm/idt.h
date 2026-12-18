@@ -8,6 +8,7 @@
 #define KEYBOARD 33
 #define MOUSE 44
 #define INTERRUPT 0x80
+#define SCHED_YIELD_VECTOR 0x45 /* программное прерывание: отдать ядро планировщику */
 
 /* COM-порты: IRQ3 — COM2/COM4, IRQ4 — COM1/COM3 */
 #define SERIAL_IRQ3 0x23

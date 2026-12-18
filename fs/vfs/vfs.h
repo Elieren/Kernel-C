@@ -18,6 +18,7 @@ typedef struct vfs_file
     int flags;
     int node; /* fatfs: id записи FAT */
     uint8_t is_dir;
+    uint8_t bkl;     /* 1 — операции backend'а идут под BKL */
     uint32_t offset; /* позиция в файле или курсор readdir */
     uint32_t color;  /* console */
     uint32_t xy;     /* console: позиция следующего write(), если has_xy */
@@ -41,6 +42,8 @@ typedef struct vfs_ops
     int (*stat)(const char *path, vfs_stat_t *out);
     int (*mkdir)(const char *path);
     int (*unlink)(const char *path);
+    /* непустой файл целиком в буфер из malloc (+ '\0'); NULL — ошибка */
+    void *(*load)(const char *path, size_t *size);
 } vfs_ops_t;
 
 extern const vfs_ops_t fatfs_ops; /* fs/vfs/fatfs.c */

@@ -27,7 +27,7 @@ static void ps2_keyboard_worker(void)
             keyboard_update_leds(); // Здесь безопасно крутиться в циклах ожидания ACK
             g_led_update_pending = false;
         }
-        halt();
+        task_background_wait();
     }
 }
 
@@ -308,7 +308,7 @@ static bool ps2_keyboard_init(void)
     if (response != KBD_RESPONSE_ACK)
         return false;
 
-    task_create(ps2_keyboard_worker, 0, "PS2KbdWorker");
+    task_create(ps2_keyboard_worker, 0, "PS2KbdWorker")->background = 1;
 
     // Инициализация состояния
     g_shift = false;

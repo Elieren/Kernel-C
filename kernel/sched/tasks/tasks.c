@@ -2,6 +2,7 @@
 #include "kernel/sched/multitask/multitask.h"
 #include "kernel/syscall/syscall.h"
 #include "fs/vfs/vfs.h"
+#include "fs/fsd/fsd.h"
 #include "mm/malloc/malloc.h"
 #include "lib/string/string.h"
 #include "drivers/video/video.h"
@@ -17,7 +18,7 @@ void zombie_reaper_task(void)
     for (;;)
     {
         reap_zombies();
-        halt();
+        task_background_wait();
     }
 }
 
@@ -33,16 +34,16 @@ void screen_refresh(void)
             screen_refresh_status = false;
             bkl_unlock_irqrestore(fl);
         }
-        halt();
+        task_background_wait();
     }
 }
 
 /* Запустить программы из /boot_d/autorun.rc (абсолютные пути через ';') */
-static void run_autorun(void)
+static void autorun_task(void)
 {
     char *list = vfs_load("/boot_d/autorun.rc", NULL);
     if (!list)
-        return;
+        task_exit(0);
 
     char *save = NULL;
     for (char *path = strtok_r(list, ";\r\n", &save); path; path = strtok_r(NULL, ";\r\n", &save))
@@ -53,14 +54,17 @@ static void run_autorun(void)
             load_and_run_program(path);
     }
     free(list);
+    task_exit(0);
 }
 
 /* Регистрация всех стартовых задач */
 void tasks_init(void)
 {
-    run_autorun();
+    /* AP уже планируют: fsd должен появиться до первой задачи с доступом к ФС */
+    fsd_start();
+    task_create(autorun_task, 0, "Autorun");
 
-    task_create(zombie_reaper_task, 0, "ZombieReap");
+    task_create(zombie_reaper_task, 0, "ZombieReap")->background = 1;
     if (graphics_mode)
-        task_create(screen_refresh, 0, "ScreenRefresh");
+        task_create(screen_refresh, 0, "ScreenRefresh")->background = 1;
 }

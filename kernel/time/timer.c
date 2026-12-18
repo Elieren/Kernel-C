@@ -4,6 +4,7 @@
 #include "clock/clock.h"
 #include "kernel/sched/multitask/multitask.h"
 #include "drivers/sound/sound.h"
+#include "drivers/block/ide/ide.h"
 #include <asm/cpu.h>
 #include <asm/tlb.h>
 
@@ -195,6 +196,9 @@ void timer_tick(void)
 
     /* Длительности тонов и очереди звуковых устройств */
     sound_tick();
+
+    /* Ждущий диск просыпается раз в тик: таймаут, потерянный IRQ */
+    ide_wake_waiter();
 
     /* Отправляем EOI PIC перед возможным переключением контекста */
     pic_send_eoi(0);

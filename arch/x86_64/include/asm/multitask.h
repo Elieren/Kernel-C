@@ -1,6 +1,7 @@
 #ifndef X86_64_MULTITASK_H
 #define X86_64_MULTITASK_H
 
+#include <asm/idt.h>
 #include <stdint.h>
 #include <stddef.h>
 
@@ -19,5 +20,11 @@ uint64_t *prepare_initial_stack(void (*entry)(void),
 void update_kernel_stack(uint64_t kstack_top);
 
 void init_task_switching(void);
+
+/* Вход в планировщик из кода ядра */
+static inline void arch_sched_yield(void)
+{
+    __asm__ volatile("int %0" ::"i"(SCHED_YIELD_VECTOR) : "memory");
+}
 
 #endif

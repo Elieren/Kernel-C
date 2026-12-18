@@ -100,7 +100,10 @@ int ide_irq_active(ide_channel_t channel);
 uint32_t ide_irq_count(ide_channel_t channel);         /* счётчик IRQ */
 const char *ide_irq_route_name(ide_channel_t channel); /* "ioapic" | "pic" | "polling" */
 
-/* Вызывается из isr_ide.asm */
-void ide_irq_handler(void);
+/* Вызывается из isr_ide.asm; 1 — разбужена ждущая задача, нужно перепланирование */
+int ide_irq_handler(void);
+
+/* Разбудить задачу, спящую в ожидании диска (IRQ14, тик таймера); 1 — она спала */
+int ide_wake_waiter(void);
 
 #endif /* IDE_H */

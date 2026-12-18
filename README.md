@@ -112,6 +112,8 @@ The goal is not to create a fully functional OS, but to understand how its key m
 
 * [x] Serial ports as files: COM1..COM4 appear as `/dev/serial`, `serial2`..`serial4` if detected; non-blocking `read()`/`write()`, IRQ-driven receive.
 
+* [x] File system is out of the BKL: requests go to the `fsd` kernel thread through a lock-free queue, callers sleep, other tasks and syscalls keep running during disk I/O.
+
 ## Iist of available commands:
 To view the list of available commands, use the "help" command.
 

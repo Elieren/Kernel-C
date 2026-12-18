@@ -6,6 +6,7 @@
 #include "kernel/time/timer.h"
 #include "kernel/power/power.h"
 #include "fs/vfs/vfs.h"
+#include "fs/fat16/fs.h"
 #include "lib/graphics/formatting/formatting.h"
 #include "drivers/video/video.h"
 #include "kernel/panic/panic.h"
@@ -179,6 +180,30 @@ static void user_free_block(task_t *cur, void *ptr)
 
 static uintptr_t syscall_dispatch(const struct syscall_regs *regs);
 
+/* Syscall'ы в ФС идут без BKL и могут заснуть в ожидании fsd (BKL для устройств берёт VFS) */
+static int syscall_is_fs(uint32_t nr)
+{
+    switch (nr)
+    {
+    case SYSCALL_TASK_CREATE:
+    case SYSCALL_CHDIR:
+    case SYSCALL_GETCWD:
+    case SYSCALL_OPEN:
+    case SYSCALL_CLOSE:
+    case SYSCALL_READ:
+    case SYSCALL_WRITE:
+    case SYSCALL_LSEEK:
+    case SYSCALL_IOCTL:
+    case SYSCALL_READDIR:
+    case SYSCALL_UNLINK:
+    case SYSCALL_MKDIR:
+    case SYSCALL_STAT:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
 uintptr_t syscall_handler(const struct syscall_regs *regs)
 {
     if (!regs)
@@ -186,8 +211,8 @@ uintptr_t syscall_handler(const struct syscall_regs *regs)
         panic("SYSCALL_NULL_REGS", false, true);
     }
 
-    /* Syscall-путь не реентерабелен (VFS, консоль): вход в ядро сериализуется
-     * BKL, вытеснение на время вызова запрещено. */
+    /* Syscall-путь не реентерабелен (консоль): вход в ядро сериализуется BKL,
+     * вытеснение на время вызова запрещено. Файловые syscall'ы идут мимо BKL. */
     /* task_exit() и task_stop(self) не возвращаются и навсегда оставили бы BKL
      * занятым. У них свой g_sched_lock — выполняем до захвата BKL. */
     switch ((uint32_t)regs->rax)
@@ -197,11 +222,25 @@ uintptr_t syscall_handler(const struct syscall_regs *regs)
         return 0;
     case SYSCALL_TASK_STOP:
         return (uintptr_t)task_stop((int)regs->rdi);
+    case SYSCALL_POWER_OFF:
+    case SYSCALL_REBOOT:
+        /* fsd ждём до захвата BKL */
+        task_kill_defer_begin();
+        fs_shutdown();
+        break;
     default:
         break;
     }
 
     uintptr_t result;
+    if (syscall_is_fs((uint32_t)regs->rax))
+    {
+        task_kill_defer_begin();
+        result = syscall_dispatch(regs);
+        task_kill_defer_end();
+        return result;
+    }
+
     unsigned long bkl_flags = bkl_lock_irqsave();
     result = syscall_dispatch(regs);
     bkl_unlock_irqrestore(bkl_flags);

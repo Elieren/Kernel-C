@@ -1,17 +1,32 @@
 #include "vfs.h"
 #include "kernel/sched/multitask/multitask.h"
 #include "lib/string/string.h"
-#include "mm/malloc/malloc.h"
+#include "lib/sync/spinlock/spinlock.h"
+
+/* VFS локов не берёт: таблица монтирования неизменяема, дескрипторы и cwd
+ * принадлежат задаче. fatfs синхронизируется через fsd, devfs идёт под BKL. */
 
 /* Точки монтирования, от частной к общей; "" — корень */
 static const struct
 {
     const char *prefix;
     const vfs_ops_t *ops;
+    uint8_t bkl;
 } mounts[] = {
-    {"/dev", &devfs_ops},
-    {"", &fatfs_ops},
+    {"/dev", &devfs_ops, 1},
+    {"", &fatfs_ops, 0},
 };
+
+/* expr под BKL, если backend его требует */
+#define BACKEND_CALL(bkl, expr)                            \
+    ({                                                     \
+        int bkl_ = (bkl);                                  \
+        unsigned long fl_ = bkl_ ? bkl_lock_irqsave() : 0; \
+        __typeof__(expr) res_ = (expr);                    \
+        if (bkl_)                                          \
+            bkl_unlock_irqrestore(fl_);                    \
+        res_;                                              \
+    })
 
 int vfs_path_join(const char *base, const char *path, char out[VFS_PATH_MAX])
 {
@@ -53,7 +68,8 @@ int vfs_path_join(const char *base, const char *path, char out[VFS_PATH_MAX])
 }
 
 /* Путь пользователя -> backend и остаток пути; abs хранит этот остаток */
-static int resolve(const char *path, char abs[VFS_PATH_MAX], const vfs_ops_t **ops, const char **rel)
+static int resolve(const char *path, char abs[VFS_PATH_MAX], const vfs_ops_t **ops,
+                   uint8_t *bkl, const char **rel)
 {
     if (!path)
         return VFS_ERR_INVAL;
@@ -71,6 +87,7 @@ static int resolve(const char *path, char abs[VFS_PATH_MAX], const vfs_ops_t **o
             continue;
 
         *ops = mounts[i].ops;
+        *bkl = mounts[i].bkl;
         *rel = abs + len + (abs[len] == '/');
         return VFS_OK;
     }
@@ -99,9 +116,9 @@ int vfs_open(const char *path, int flags)
     if (fd == VFS_MAX_FDS)
         return VFS_ERR_NOSPC;
 
-    int rc = resolve(path, abs, &f.ops, &rel);
+    int rc = resolve(path, abs, &f.ops, &f.bkl, &rel);
     if (rc == VFS_OK)
-        rc = f.ops->open(&f, rel, flags);
+        rc = BACKEND_CALL(f.bkl, f.ops->open(&f, rel, flags));
     if (rc != VFS_OK)
         return rc;
 
@@ -116,7 +133,12 @@ int vfs_close(int fd)
         return VFS_ERR_BADF;
 
     if (f->ops->close)
+    {
+        unsigned long fl = f->bkl ? bkl_lock_irqsave() : 0;
         f->ops->close(f);
+        if (f->bkl)
+            bkl_unlock_irqrestore(fl);
+    }
     f->ops = NULL;
     return VFS_OK;
 }
@@ -128,7 +150,7 @@ long vfs_read(int fd, void *buf, size_t size)
         return VFS_ERR_BADF;
     if (f->is_dir)
         return VFS_ERR_ISDIR;
-    return f->ops->read ? f->ops->read(f, buf, size) : VFS_ERR_NOSYS;
+    return f->ops->read ? BACKEND_CALL(f->bkl, f->ops->read(f, buf, size)) : VFS_ERR_NOSYS;
 }
 
 long vfs_write(int fd, const void *buf, size_t size)
@@ -136,7 +158,7 @@ long vfs_write(int fd, const void *buf, size_t size)
     vfs_file_t *f = get_file(fd);
     if (!f || (f->flags & O_ACCMODE) == O_RDONLY)
         return VFS_ERR_BADF;
-    return f->ops->write ? f->ops->write(f, buf, size) : VFS_ERR_NOSYS;
+    return f->ops->write ? BACKEND_CALL(f->bkl, f->ops->write(f, buf, size)) : VFS_ERR_NOSYS;
 }
 
 long vfs_lseek(int fd, long offset, int whence)
@@ -144,7 +166,7 @@ long vfs_lseek(int fd, long offset, int whence)
     vfs_file_t *f = get_file(fd);
     if (!f)
         return VFS_ERR_BADF;
-    return f->ops->lseek ? f->ops->lseek(f, offset, whence) : VFS_ERR_NOSYS;
+    return f->ops->lseek ? BACKEND_CALL(f->bkl, f->ops->lseek(f, offset, whence)) : VFS_ERR_NOSYS;
 }
 
 long vfs_ioctl(int fd, uint32_t cmd, uintptr_t arg)
@@ -152,7 +174,7 @@ long vfs_ioctl(int fd, uint32_t cmd, uintptr_t arg)
     vfs_file_t *f = get_file(fd);
     if (!f)
         return VFS_ERR_BADF;
-    return f->ops->ioctl ? f->ops->ioctl(f, cmd, arg) : VFS_ERR_NOSYS;
+    return f->ops->ioctl ? BACKEND_CALL(f->bkl, f->ops->ioctl(f, cmd, arg)) : VFS_ERR_NOSYS;
 }
 
 int vfs_readdir(int fd, vfs_dirent_t *out)
@@ -163,7 +185,7 @@ int vfs_readdir(int fd, vfs_dirent_t *out)
     if (!f->is_dir)
         return VFS_ERR_NOTDIR;
     memset(out, 0, sizeof(*out));
-    return f->ops->readdir(f, out);
+    return BACKEND_CALL(f->bkl, f->ops->readdir(f, out));
 }
 
 int vfs_stat(const char *path, vfs_stat_t *out)
@@ -171,9 +193,10 @@ int vfs_stat(const char *path, vfs_stat_t *out)
     char abs[VFS_PATH_MAX];
     const vfs_ops_t *ops;
     const char *rel;
+    uint8_t bkl;
 
-    int rc = resolve(path, abs, &ops, &rel);
-    return rc != VFS_OK ? rc : ops->stat(rel, out);
+    int rc = resolve(path, abs, &ops, &bkl, &rel);
+    return rc != VFS_OK ? rc : BACKEND_CALL(bkl, ops->stat(rel, out));
 }
 
 int vfs_mkdir(const char *path)
@@ -181,11 +204,12 @@ int vfs_mkdir(const char *path)
     char abs[VFS_PATH_MAX];
     const vfs_ops_t *ops;
     const char *rel;
+    uint8_t bkl;
 
-    int rc = resolve(path, abs, &ops, &rel);
+    int rc = resolve(path, abs, &ops, &bkl, &rel);
     if (rc != VFS_OK)
         return rc;
-    return ops->mkdir ? ops->mkdir(rel) : VFS_ERR_NOSYS;
+    return ops->mkdir ? BACKEND_CALL(bkl, ops->mkdir(rel)) : VFS_ERR_NOSYS;
 }
 
 int vfs_unlink(const char *path)
@@ -193,11 +217,12 @@ int vfs_unlink(const char *path)
     char abs[VFS_PATH_MAX];
     const vfs_ops_t *ops;
     const char *rel;
+    uint8_t bkl;
 
-    int rc = resolve(path, abs, &ops, &rel);
+    int rc = resolve(path, abs, &ops, &bkl, &rel);
     if (rc != VFS_OK)
         return rc;
-    return ops->unlink ? ops->unlink(rel) : VFS_ERR_NOSYS;
+    return ops->unlink ? BACKEND_CALL(bkl, ops->unlink(rel)) : VFS_ERR_NOSYS;
 }
 
 int vfs_chdir(const char *path)
@@ -232,29 +257,14 @@ int vfs_getcwd(char *buf, size_t size)
 
 void *vfs_load(const char *path, size_t *size)
 {
-    vfs_stat_t st;
-    if (vfs_stat(path, &st) != VFS_OK || st.type != VFS_TYPE_FILE || !st.size)
+    char abs[VFS_PATH_MAX];
+    const vfs_ops_t *ops;
+    const char *rel;
+    uint8_t bkl;
+
+    if (resolve(path, abs, &ops, &bkl, &rel) != VFS_OK || !ops->load)
         return NULL;
-
-    int fd = vfs_open(path, O_RDONLY);
-    if (fd < 0)
-        return NULL;
-
-    char *buf = malloc((size_t)st.size + 1);
-    if (buf && vfs_read(fd, buf, st.size) != (long)st.size)
-    {
-        free(buf);
-        buf = NULL;
-    }
-    vfs_close(fd);
-
-    if (buf)
-    {
-        buf[st.size] = '\0';
-        if (size)
-            *size = st.size;
-    }
-    return buf;
+    return BACKEND_CALL(bkl, ops->load(rel, size));
 }
 
 void vfs_init_stdio(task_t *t)
@@ -263,6 +273,7 @@ void vfs_init_stdio(task_t *t)
     {
         vfs_file_t *f = &t->fds[fd];
         f->ops = &devfs_ops;
+        f->bkl = 1;
         f->flags = fd ? O_WRONLY : O_RDONLY;
         devfs_ops.open(f, "console", f->flags);
     }
