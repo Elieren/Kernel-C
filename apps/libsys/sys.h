@@ -22,6 +22,9 @@ static inline long syscall3(long num, long a1, long a2, long a3)
 #define SYS2(n, a, b) syscall3(n, (long)(a), (long)(b), 0)
 #define SYS3(n, a, b, c) syscall3(n, (long)(a), (long)(b), (long)(c))
 
+/* уснуть до ближайшего прерывания */
+static inline void sys_wait_irq(void) { SYS0(SYSCALL_WAIT_IRQ); }
+
 /* Строки */
 static inline size_t sys_strlen(const char *s)
 {
@@ -70,7 +73,7 @@ static inline long sys_write_all(int fd, const void *buf, size_t size)
         long n = sys_write(fd, p, size);
         if (n == VFS_ERR_BUSY)
         {
-            asm volatile("pause");
+            sys_wait_irq();
             continue;
         }
         if (n <= 0)

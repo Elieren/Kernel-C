@@ -17,6 +17,9 @@ static framebuffer_info_t *g_fb = NULL;
 
 static uint8_t *g_backbuffer = NULL; // виртуальный буфер для всего экрана
 
+/* изменённые строки [y0, y1) бэкбуфера: y0 — старшие 32 бита, y1 — младшие */
+static uint64_t g_dirty = 0;
+
 static cell_t *g_cells = NULL;
 static uint64_t g_total_cells = 0;
 static grid_t g_grid = {0, 0};
@@ -27,7 +30,6 @@ static uint32_t g_cy = 0;
 #define TAB_SIZE 8
 
 static void gfx_scroll_cells(void);
-static void gfx_draw_all_from_cells(void);
 
 /* --------------------------------------------------------------------------- */
 
@@ -83,7 +85,38 @@ static inline bool in_bounds(int32_t x, int32_t y)
     return true;
 }
 
-static void gfx_put_pixel_backbuffer(uint32_t x, uint32_t y, uint32_t color)
+/* пометить строки [y0, y1) как изменённые */
+static void gfx_mark_dirty(uint32_t y0, uint32_t y1)
+{
+    if (!g_fb)
+        return;
+    if (y1 > g_fb->height)
+        y1 = g_fb->height;
+    if (y0 >= y1)
+        return;
+
+    uint64_t old = __atomic_load_n(&g_dirty, __ATOMIC_RELAXED);
+    for (;;)
+    {
+        uint32_t o0 = (uint32_t)(old >> 32), o1 = (uint32_t)old;
+        uint32_t n0 = y0, n1 = y1;
+        if (o0 < o1)
+        {
+            if (o0 < n0)
+                n0 = o0;
+            if (o1 > n1)
+                n1 = o1;
+            if (n0 == o0 && n1 == o1)
+                return; /* уже покрыто */
+        }
+        if (__atomic_compare_exchange_n(&g_dirty, &old, ((uint64_t)n0 << 32) | n1, false,
+                                        __ATOMIC_RELEASE, __ATOMIC_RELAXED))
+            return;
+    }
+}
+
+/* пиксель без пометки dirty */
+static void gfx_put_pixel_raw(uint32_t x, uint32_t y, uint32_t color)
 {
     if (!g_fb || !g_backbuffer)
         return;
@@ -104,33 +137,19 @@ static void gfx_put_pixel_backbuffer(uint32_t x, uint32_t y, uint32_t color)
     }
 }
 
+static void gfx_put_pixel_backbuffer(uint32_t x, uint32_t y, uint32_t color)
+{
+    gfx_put_pixel_raw(x, y, color);
+    gfx_mark_dirty(y, y + 1);
+}
+
 static void gfx_clear_backbuffer(void)
 {
     if (!g_fb || !g_backbuffer)
         return;
 
-    uint32_t height = g_fb->height;
-    uint32_t pitch = g_fb->pitch;
-    uint8_t bpp = g_fb->bpp;
-
-    if (bpp == 32)
-    {
-        // каждая строка pitch байт, но пишем 4 байта за раз
-        uint32_t *buf32 = (uint32_t *)g_backbuffer;
-        uint32_t words_per_row = pitch / 4;
-
-        for (uint32_t y = 0; y < height; y++)
-        {
-            uint32_t *row_ptr = buf32 + y * words_per_row;
-            for (uint32_t x = 0; x < words_per_row; x++)
-                row_ptr[x] = 0x00000000; // чёрный цвет
-        }
-    }
-    else if (bpp == 24)
-    {
-        // 24bpp - проще memset всей строки
-        memset(g_backbuffer, 0, pitch * height);
-    }
+    memset(g_backbuffer, 0, (size_t)g_fb->pitch * g_fb->height);
+    gfx_mark_dirty(0, g_fb->height);
 }
 
 /* --------------------------------------------------------------------------- */
@@ -184,6 +203,69 @@ static void gfx_init()
     g_total_cells = total;
 
     gfx_create_backbuffer();
+    gfx_mark_dirty(0, g_fb->height);
+}
+
+// ============================ cell blit ============================
+
+/* глиф в бэкбуфер, при glyph == NULL — заливка цветом */
+static void gfx_cell_blit(int x0, int y0, const uint8_t *glyph, uint32_t color)
+{
+    if (!g_fb || !g_backbuffer)
+        return;
+
+    if (g_fb->bpp == 32 && x0 >= 0 && y0 >= 0 &&
+        (uint32_t)x0 + GLYPH_W <= g_fb->width && (uint32_t)y0 + GLYPH_H <= g_fb->height)
+    {
+        uint8_t *row = g_backbuffer + (size_t)y0 * g_fb->pitch + (size_t)x0 * 4;
+        for (int r = 0; r < GLYPH_H; r++, row += g_fb->pitch)
+        {
+            uint32_t *d = (uint32_t *)row;
+            if (!glyph)
+            {
+                for (int c = 0; c < GLYPH_W; c++)
+                    d[c] = color;
+            }
+            else
+            {
+                uint8_t line = glyph[r];
+                for (int c = 0; c < 8; c++)
+                    if (line & (0x80u >> c))
+                        d[c] = color;
+            }
+        }
+    }
+    else
+    {
+        for (int r = 0; r < GLYPH_H; r++)
+        {
+            uint8_t line = glyph ? glyph[r] : 0xFF;
+            for (int c = 0; c < GLYPH_W; c++)
+                if (!glyph || (c < 8 && (line & (0x80u >> c))))
+                    gfx_put_pixel_raw((uint32_t)(x0 + c), (uint32_t)(y0 + r), color);
+        }
+    }
+
+    if (y0 < 0)
+        y0 = 0;
+    gfx_mark_dirty((uint32_t)y0, (uint32_t)y0 + GLYPH_H);
+}
+
+/* перерисовать ячейку из g_cells */
+static void gfx_draw_cell(uint32_t gx, uint32_t gy)
+{
+    if (!g_cells || gx >= g_grid.cols || gy >= g_grid.rows)
+        return;
+
+    uint64_t idx = cell_index(gx, gy);
+    char ch = g_cells[idx].ch;
+    uint32_t color = g_cells[idx].color;
+    point_t p = glyph_pixel_pos(gx, gy, CELL_SW, CELL_SH, SCREEN_MARGIN, /*scale*/ 1);
+
+    if (ch == 0)
+        gfx_cell_blit((int)p.x, (int)p.y, NULL, color);
+    else
+        gfx_cell_blit((int)p.x, (int)p.y, font_get_glyph(ch), color);
 }
 
 // ============================ char ============================
@@ -199,7 +281,7 @@ static void gfx_put_char_position(char ch, uint32_t gx, uint32_t gy, uint32_t co
     g_cells[idx].ch = ch;
     g_cells[idx].color = color;
 
-    gfx_draw_all_from_cells();
+    gfx_draw_cell(gx, gy);
 }
 
 static void gfx_put_char(char ch, uint32_t color)
@@ -219,25 +301,17 @@ static void gfx_put_char(char ch, uint32_t color)
             gfx_scroll_cells();     /* сдвигаем содержимое вверх */
             g_cy = g_grid.rows - 1; /* остаёмся на последней строке */
         }
-
-        gfx_draw_all_from_cells();
         return;
     }
 
     /* записать символ в текущую позицию */
-    if (g_cx < g_grid.cols && g_cy < g_grid.rows)
-    {
-        uint64_t idx = cell_index(g_cx, g_cy);
-        g_cells[idx].ch = ch;
-        g_cells[idx].color = color;
-    }
-    else
-    {
-        /* вне экрана - ничего не делаем */
+    if (g_cx >= g_grid.cols || g_cy >= g_grid.rows)
+        return; /* вне экрана - ничего не делаем */
 
-        gfx_draw_all_from_cells();
-        return;
-    }
+    uint64_t idx = cell_index(g_cx, g_cy);
+    g_cells[idx].ch = ch;
+    g_cells[idx].color = color;
+    gfx_draw_cell(g_cx, g_cy);
 
     g_cx++;
     if (g_cx >= g_grid.cols)
@@ -250,8 +324,6 @@ static void gfx_put_char(char ch, uint32_t color)
             g_cy = g_grid.rows - 1;
         }
     }
-
-    gfx_draw_all_from_cells();
 
     // gfx_update_cursor(g_cx, g_cy);
 }
@@ -289,6 +361,7 @@ static void gfx_put_string_position(const char *str,
                 uint64_t idx = cell_index(col, row);
                 g_cells[idx].ch = ' ';
                 g_cells[idx].color = color;
+                gfx_draw_cell(col, row);
                 col++;
             }
         }
@@ -299,15 +372,17 @@ static void gfx_put_string_position(const char *str,
             uint64_t idx = cell_index(col, row);
             g_cells[idx].ch = c;
             g_cells[idx].color = color;
+            gfx_draw_cell(col, row);
             col++;
         }
 
         if (col >= cols)
             break;
     }
-
-    gfx_draw_all_from_cells();
 }
+
+static void gfx_scroll_cells_model(void);
+static void gfx_scroll_pixels(uint32_t lines);
 
 static void gfx_put_string(const char *str, uint32_t color)
 {
@@ -315,6 +390,9 @@ static void gfx_put_string(const char *str, uint32_t color)
         return;
     if (g_grid.cols == 0 || g_grid.rows == 0)
         return;
+
+    /* картинку сдвигаем один раз в конце; после первой прокрутки ячейки не рисуем */
+    uint32_t scrolled = 0;
 
     for (size_t i = 0; str[i]; ++i)
     {
@@ -326,7 +404,8 @@ static void gfx_put_string(const char *str, uint32_t color)
             g_cy++;
             if (g_cy >= g_grid.rows)
             {
-                gfx_scroll_cells();     /* сдвигаем содержимое вверх */
+                gfx_scroll_cells_model(); /* сдвигаем содержимое вверх */
+                scrolled++;
                 g_cy = g_grid.rows - 1; /* остаёмся на последней строке */
             }
             continue; /* продолжить обработку следующего символа */
@@ -342,6 +421,8 @@ static void gfx_put_string(const char *str, uint32_t color)
                     uint64_t idx = cell_index(g_cx, g_cy);
                     g_cells[idx].ch = ' ';
                     g_cells[idx].color = color;
+                    if (!scrolled)
+                        gfx_draw_cell(g_cx, g_cy);
                 }
                 g_cx++;
                 if (g_cx >= g_grid.cols)
@@ -350,7 +431,8 @@ static void gfx_put_string(const char *str, uint32_t color)
                     g_cy++;
                     if (g_cy >= g_grid.rows)
                     {
-                        gfx_scroll_cells();
+                        gfx_scroll_cells_model();
+                        scrolled++;
                         g_cy = g_grid.rows - 1;
                     }
                 }
@@ -364,6 +446,8 @@ static void gfx_put_string(const char *str, uint32_t color)
             uint64_t idx = cell_index(g_cx, g_cy);
             g_cells[idx].ch = c;
             g_cells[idx].color = color;
+            if (!scrolled)
+                gfx_draw_cell(g_cx, g_cy);
         }
         else
         {
@@ -378,25 +462,26 @@ static void gfx_put_string(const char *str, uint32_t color)
             g_cy++;
             if (g_cy >= g_grid.rows)
             {
-                gfx_scroll_cells();
+                gfx_scroll_cells_model();
+                scrolled++;
                 g_cy = g_grid.rows - 1;
             }
         }
     }
 
-    gfx_draw_all_from_cells();
+    if (scrolled)
+        gfx_scroll_pixels(scrolled);
 
     // gfx_update_cursor(g_cx, g_cy);
 }
 
 // =================================================================
 
-static void gfx_scroll_cells(void)
+/* прокрутка модели: ячейки и курсор */
+static void gfx_scroll_cells_model(void)
 {
     if (!g_cells || g_grid.rows == 0 || g_grid.cols == 0)
         return;
-
-    gfx_clear_backbuffer();
 
     size_t cols = g_grid.cols;
     size_t rows = g_grid.rows;
@@ -411,8 +496,45 @@ static void gfx_scroll_cells(void)
     // Курсор остаётся на последней строке, в начале
     g_cy = rows - 1;
     g_cx = 0;
+}
 
-    gfx_draw_all_from_cells();
+/* сдвиг бэкбуфера на lines строк и перерисовка нижних */
+static void gfx_scroll_pixels(uint32_t lines)
+{
+    if (!g_cells || !g_fb || !g_backbuffer || g_grid.rows == 0 || lines == 0)
+        return;
+
+    uint32_t rows = g_grid.rows;
+    uint32_t top = SCREEN_MARGIN;
+    uint32_t band = rows * GLYPH_H; /* высота текстовой области в пикселях */
+
+    if (lines >= rows || top + band > g_fb->height)
+    {
+        /* прокручено больше экрана: рисуем заново */
+        gfx_clear_backbuffer();
+        for (uint32_t gy = 0; gy < rows; ++gy)
+            for (uint32_t gx = 0; gx < g_grid.cols; ++gx)
+                if (g_cells[cell_index(gx, gy)].ch)
+                    gfx_draw_cell(gx, gy);
+        return;
+    }
+
+    size_t pitch = g_fb->pitch;
+    uint8_t *base = g_backbuffer + (size_t)top * pitch;
+    size_t shift = (size_t)lines * GLYPH_H;
+    memmove(base, base + shift * pitch, (size_t)(band - shift) * pitch);
+    memset(base + (size_t)(band - shift) * pitch, 0, shift * pitch);
+    gfx_mark_dirty(top, top + band);
+
+    for (uint32_t gy = rows - lines; gy < rows; ++gy)
+        for (uint32_t gx = 0; gx < g_grid.cols; ++gx)
+            gfx_draw_cell(gx, gy);
+}
+
+static void gfx_scroll_cells(void)
+{
+    gfx_scroll_cells_model();
+    gfx_scroll_pixels(1);
 }
 
 static void gfx_clear_cells(void)
@@ -425,8 +547,6 @@ static void gfx_clear_cells(void)
     memset(g_cells, 0, (size_t)g_total_cells * sizeof(cell_t));
     g_cx = 0;
     g_cy = 0;
-
-    gfx_draw_all_from_cells();
 }
 
 static void gfx_backspace(uint32_t n)
@@ -452,56 +572,26 @@ static void gfx_backspace(uint32_t n)
         uint64_t idx = cell_index(g_cx, g_cy);
         g_cells[idx].ch = 0;
         g_cells[idx].color = 0;
-    }
-
-    gfx_draw_all_from_cells();
-}
-
-/* Заливает цветом целую ячейку символа. Размер берётся из GLYPH_W/GLYPH_H,
- * поэтому при смене высоты глифа ничего больше править не нужно. */
-static void gfx_fill_cell(int x0, int y0, uint32_t color)
-{
-    for (int row = 0; row < GLYPH_H; row++)
-        for (int col = 0; col < GLYPH_W; col++)
-            gfx_put_pixel_backbuffer((uint32_t)(x0 + col), (uint32_t)(y0 + row), color);
-}
-
-static void gfx_draw_all_from_cells(void)
-{
-    if (!g_cells)
-        return;
-
-    for (uint32_t gy = 0; gy < g_grid.rows; ++gy)
-    {
-        for (uint32_t gx = 0; gx < g_grid.cols; ++gx)
-        {
-            uint64_t idx = cell_index(gx, gy);
-            char ch = g_cells[idx].ch;
-            uint32_t color = g_cells[idx].color;
-            point_t p = glyph_pixel_pos(gx, gy, CELL_SW, CELL_SH, SCREEN_MARGIN, /*scale*/ 1);
-            if (ch == 0)
-            {
-                /* стираем всю ячейку GLYPH_W x GLYPH_H */
-                gfx_fill_cell((int)p.x, (int)p.y, color);
-            }
-            else
-            {
-                const uint8_t *glyph = font_get_glyph(ch);
-                gfx_draw_glyph(glyph, p.x, p.y, color, 1);
-            }
-        }
+        gfx_draw_cell(g_cx, g_cy);
     }
 }
 
+/* копирует на экран только изменённые строки */
 static void gfx_update_screen(void)
 {
     if (!g_fb || !g_backbuffer)
         return;
 
-    uint8_t *fb_ptr = (uint8_t *)phys_to_virt(g_fb->addr);
-    size_t size = g_fb->pitch * g_fb->height;
+    uint64_t d = __atomic_exchange_n(&g_dirty, 0, __ATOMIC_ACQUIRE);
+    uint32_t y0 = (uint32_t)(d >> 32), y1 = (uint32_t)d;
+    if (y0 >= y1)
+        return;
 
-    memcpy(fb_ptr, g_backbuffer, size);
+    uint8_t *fb_ptr = (uint8_t *)phys_to_virt(g_fb->addr);
+    size_t off = (size_t)y0 * g_fb->pitch;
+    size_t size = (size_t)(y1 - y0) * g_fb->pitch;
+
+    memcpy(fb_ptr + off, g_backbuffer + off, size);
 }
 
 /* --------------------------------------------------------------------------- */
@@ -586,6 +676,7 @@ static void draw_hline_clipped(int32_t x0, int32_t x1, int32_t y, uint32_t color
         x1 = (int32_t)g_fb->width - 1;
 
     uint64_t row_offset = (uint64_t)y * g_fb->pitch;
+    gfx_mark_dirty((uint32_t)y, (uint32_t)y + 1);
 
     if (g_fb->bpp == 32)
     {
@@ -784,17 +875,7 @@ void gfx_draw_glyph(const uint8_t *glyph, int x0, int y0, uint32_t color, int sc
     if (scale == 1)
     {
         /* быстрый путь для scale == 1 */
-        for (int row = 0; row < GLYPH_H; row++)
-        {
-            uint8_t line = glyph[row];
-            for (int col = 0; col < 8; col++)
-            {
-                if (line & (1u << (7 - col)))
-                {
-                    gfx_put_pixel_backbuffer((uint32_t)(x0 + col), (uint32_t)(y0 + row), color);
-                }
-            }
-        }
+        gfx_cell_blit(x0, y0, glyph, color);
     }
     else
     {

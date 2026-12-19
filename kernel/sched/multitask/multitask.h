@@ -82,6 +82,8 @@ void task_sleep_unless(int (*cond)(void *arg), void *arg);
 int task_wake(task_t *t);
 /* Ожидание служебной задачи: уступить готовым задачам, иначе halt() */
 void task_background_wait(void);
+/* Ожидание прерывания: уступить готовым задачам или halt, звать в цикле */
+void task_wait_irq(void);
 
 /* Границы syscall'а, который может заснуть: kill откладывается до _end() */
 void task_kill_defer_begin(void);

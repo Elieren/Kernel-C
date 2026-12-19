@@ -34,7 +34,7 @@ void paging_unmap_user_region(uint64_t *pml4, void *addr, size_t size);
 #define USER_PERM_W 0x1u
 #define USER_PERM_X 0x2u
 
-/* [offset, offset+size] от начала образа; чтение всегда разрешено */
+/* [offset, offset+size) от начала образа; чтение всегда разрешено */
 typedef struct
 {
     size_t offset;

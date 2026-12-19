@@ -159,6 +159,13 @@ void *memmove(void *dst0, const void *src0, size_t n)
 
     if (dst < src) /* копируем вперед */
     {
+#if defined(__x86_64__)
+        /* прямой rep movsb корректен и при перекрытии */
+        __asm__ volatile("cld; rep movsb"
+                         : "+D"(dst), "+S"(src), "+c"(n)
+                         :
+                         : "memory");
+#else
         size_t word = sizeof(uintptr_t);
         while (n && ((uintptr_t)dst & (word - 1)))
         {
@@ -178,6 +185,7 @@ void *memmove(void *dst0, const void *src0, size_t n)
         src = (const unsigned char *)sw;
         while (n--)
             *dst++ = *src++;
+#endif
     }
     else /* dst > src - копируем назад */
     {

@@ -16,7 +16,7 @@ void _start(int argc, char **argv)
         n = sys_read(fd, buf, sizeof(buf));
         if (n == VFS_ERR_BUSY) /* данных пока нет */
         {
-            asm volatile("pause");
+            sys_wait_irq();
             continue;
         }
         if (n <= 0)

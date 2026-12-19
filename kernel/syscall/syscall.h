@@ -24,6 +24,7 @@
 #define SYSCALL_TASK_EXIT 204
 #define SYSCALL_TASK_IS_ALIVE 205
 #define SYSCALL_SET_FOREGROUND 206
+#define SYSCALL_WAIT_IRQ 207 /* () уснуть до прерывания */
 
 #define THROW_AN_EXCEPTION 300
 

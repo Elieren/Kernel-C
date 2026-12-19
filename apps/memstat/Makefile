@@ -15,7 +15,7 @@ endif
 CC := gcc
 LD := ld
 
-CFLAGS := -m64 -c -ffreestanding -fno-builtin -nostdlib -fno-stack-protector
+CFLAGS := -m64 -c -ffreestanding -fno-builtin -nostdlib -fno-stack-protector -O2
 
 # max-page-size=0x1000 — сегменты по 4 KiB, ядро выставляет права постранично
 # -s — убрать таблицы символов, грузчику нужны только program headers

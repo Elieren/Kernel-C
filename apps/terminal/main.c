@@ -152,7 +152,7 @@ static void run(void)
     /* Ctrl+C для foreground-задачи обрабатывает ядро, мы только ждём */
     sys_set_foreground(pid);
     while (sys_task_is_alive(pid))
-        asm volatile("pause");
+        sys_wait_irq();
     sys_set_foreground(0);
 }
 
@@ -162,7 +162,7 @@ static unsigned char next_char(void)
 {
     unsigned char c;
     while (sys_read(kbd, &c, 1) != 1)
-        asm volatile("pause");
+        sys_wait_irq();
     return c;
 }
 

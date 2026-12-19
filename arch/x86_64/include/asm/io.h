@@ -40,4 +40,21 @@ static inline void io_write32(uintptr_t port, uint32_t data)
     __asm__ volatile("outl %0, %1" : : "a"(data), "Nd"((uint16_t)port));
 }
 
+/* блочный ввод/вывод слов */
+static inline void io_read16_rep(uintptr_t port, void *dst, uint32_t words)
+{
+    __asm__ volatile("cld; rep insw"
+                     : "+D"(dst), "+c"(words)
+                     : "d"((uint16_t)port)
+                     : "memory");
+}
+
+static inline void io_write16_rep(uintptr_t port, const void *src, uint32_t words)
+{
+    __asm__ volatile("cld; rep outsw"
+                     : "+S"(src), "+c"(words)
+                     : "d"((uint16_t)port)
+                     : "memory");
+}
+
 #endif

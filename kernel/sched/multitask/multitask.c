@@ -188,7 +188,8 @@ task_t *task_create(void (*entry)(void), size_t stack_size, const char *name)
 /* background-задача получает каждый N-й выбор, пока есть другая работа */
 #define BACKGROUND_PERIOD 8
 
-void task_background_wait(void)
+/* есть ли готовая задача, кроме служебных */
+static int other_task_ready(void)
 {
     int busy = 0;
     unsigned long flags = spin_lock_irqsave(&g_sched_lock);
@@ -204,11 +205,29 @@ void task_background_wait(void)
         it = it->next;
     } while (it != task_ring);
     spin_unlock_irqrestore(&g_sched_lock, flags);
+    return busy;
+}
 
-    if (busy)
+void task_background_wait(void)
+{
+    if (other_task_ready())
         arch_sched_yield();
     else
         halt();
+}
+
+/* уступить готовым задачам или halt до прерывания (sti;hlt без потери wakeup) */
+void task_wait_irq(void)
+{
+    unsigned long flags = save_flags();
+    local_irq_disable();
+
+    if (other_task_ready())
+        arch_sched_yield();
+    else
+        safe_halt();
+
+    restore_flags(flags);
 }
 
 /* Выбор следующей READY задачи (round-robin), под g_sched_lock.

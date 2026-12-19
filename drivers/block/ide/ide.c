@@ -293,6 +293,8 @@ static int ide_wait_complete(ide_disk_t *disk, int what, uint32_t max_wakes)
 
     if (!ide_disk_irq_active(disk) || !ide_can_sleep())
     {
+        /* 400 нс до опроса STATUS */
+        io_delay(disk->ctrl_port);
         int rc = wait_bsy_clear(disk->base_port, disk->ctrl_port, IDE_TIMEOUT_LOOPS);
         if (rc != IDE_OK)
             return rc;
@@ -333,20 +335,6 @@ static uint64_t ident_words_to_u64(const uint16_t ident[256], int w)
     v |= (uint64_t)ident[w + 2] << 32;
     v |= (uint64_t)ident[w + 3] << 48;
     return v;
-}
-
-/* Прочитать один сектор (256 слов) в aligned_words */
-static void read_sector_words_to(uint16_t base, uint16_t aligned_words[256])
-{
-    for (int i = 0; i < 256; ++i)
-        aligned_words[i] = io_read16(base + IDE_DATA);
-}
-
-/* Записать один сектор (256 слов) из aligned_words */
-static void write_sector_words_from(uint16_t base, const uint16_t aligned_words[256])
-{
-    for (int i = 0; i < 256; ++i)
-        io_write16(base + IDE_DATA, aligned_words[i]);
 }
 
 /* IDENTIFY: заполняет ident_buffer и поля disk */
@@ -502,6 +490,81 @@ static inline int is_aligned_2(const void *ptr)
     return (((uintptr_t)ptr) & 1u) == 0;
 }
 
+/* секторов на одну ATA-команду */
+#define IDE_MAX_SECTORS_PER_CMD 256u
+
+static inline int ide_need_lba48(const ide_disk_t *disk, uint64_t lba, uint32_t n)
+{
+    return disk->supports_lba48 && (lba + n - 1 > 0x0FFFFFFFull);
+}
+
+/* один сектор из регистра данных */
+static void ide_pio_in(const ide_disk_t *disk, uint8_t *dest)
+{
+    if (disk->sector_size == 512)
+    {
+        if (is_aligned_2(dest))
+        {
+            io_read16_rep(disk->base_port + IDE_DATA, dest, 256);
+        }
+        else
+        {
+            uint16_t tmp[256];
+            io_read16_rep(disk->base_port + IDE_DATA, tmp, 256);
+            memcpy(dest, tmp, 512);
+        }
+        return;
+    }
+
+    for (int i = 0; i < disk->sector_size / 2; ++i)
+    {
+        uint16_t w = io_read16(disk->base_port + IDE_DATA);
+        dest[2 * i + 0] = (uint8_t)(w & 0xFF);
+        dest[2 * i + 1] = (uint8_t)((w >> 8) & 0xFF);
+    }
+}
+
+/* один сектор в регистр данных */
+static void ide_pio_out(const ide_disk_t *disk, const uint8_t *src)
+{
+    if (disk->sector_size == 512)
+    {
+        if (is_aligned_2(src))
+        {
+            io_write16_rep(disk->base_port + IDE_DATA, src, 256);
+        }
+        else
+        {
+            uint16_t tmp[256];
+            memcpy(tmp, src, 512);
+            io_write16_rep(disk->base_port + IDE_DATA, tmp, 256);
+        }
+        return;
+    }
+
+    for (int i = 0; i < disk->sector_size / 2; ++i)
+    {
+        uint16_t w = (uint16_t)src[2 * i] | ((uint16_t)src[2 * i + 1] << 8);
+        io_write16(disk->base_port + IDE_DATA, w);
+    }
+}
+
+/* команда на n секторов; 1 — использован LBA48 */
+static int ide_issue(const ide_disk_t *disk, uint64_t lba, uint32_t n, int write)
+{
+    if (ide_need_lba48(disk, lba, n))
+    {
+        setup_lba48_regs(disk->base_port, disk->ctrl_port, lba, (uint16_t)n, disk->drive);
+        io_write8(disk->base_port + IDE_COMMAND,
+                  write ? IDE_CMD_WRITE_SECTORS_EXT : IDE_CMD_READ_SECTORS_EXT);
+        return 1;
+    }
+
+    setup_lba28_regs(disk->base_port, disk->ctrl_port, (uint32_t)lba, (uint8_t)n, disk->drive);
+    io_write8(disk->base_port + IDE_COMMAND, write ? IDE_CMD_WRITE_SECTORS : IDE_CMD_READ_SECTORS);
+    return 0;
+}
+
 /* Чтение секторов */
 int ide_read_sectors(ide_disk_t *disk, uint64_t lba, uint32_t count, void *buffer)
 {
@@ -513,69 +576,28 @@ int ide_read_sectors(ide_disk_t *disk, uint64_t lba, uint32_t count, void *buffe
 
     ide_bind_self(disk); /* IRQ14 на текущее ядро */
 
-    const uint32_t max_per_op = 256;
-    uint8_t *user_buf = (uint8_t *)buffer;
+    uint8_t *dest = (uint8_t *)buffer;
     uint32_t remaining = count;
-
-    uint16_t tmp_sector_words[256];
 
     while (remaining)
     {
-        uint32_t chunk = remaining > max_per_op ? max_per_op : remaining;
+        uint32_t chunk = remaining > IDE_MAX_SECTORS_PER_CMD ? IDE_MAX_SECTORS_PER_CMD : remaining;
+
+        ide_issue(disk, lba, chunk, 0);
 
         for (uint32_t s = 0; s < chunk; ++s)
         {
-            uint64_t cur_lba = lba + (count - remaining) + s;
-
-            if (disk->supports_lba48 && (cur_lba > 0x0FFFFFFF))
-            {
-                setup_lba48_regs(disk->base_port, disk->ctrl_port, cur_lba, 1, disk->drive);
-                io_write8(disk->base_port + IDE_COMMAND, IDE_CMD_READ_SECTORS_EXT);
-            }
-            else
-            {
-                uint32_t cur_lba32 = (uint32_t)cur_lba;
-                setup_lba28_regs(disk->base_port, disk->ctrl_port, cur_lba32, 1, disk->drive);
-                io_write8(disk->base_port + IDE_COMMAND, IDE_CMD_READ_SECTORS);
-            }
-
             /* ждём IRQ14: сектор готов */
             int rc = ide_wait_complete(disk, IDE_WAIT_DRQ, IDE_IRQ_WAKES);
             if (rc != IDE_OK)
                 return rc;
 
-            int bytes_per_sector = disk->sector_size;
-            int words_per_sector = bytes_per_sector / 2;
-
-            uint8_t *dest = user_buf + ((count - remaining) + s) * (size_t)bytes_per_sector;
-            if (is_aligned_2(dest) && bytes_per_sector == 512)
-            {
-                uint16_t *wptr = (uint16_t *)dest;
-                for (int i = 0; i < words_per_sector; ++i)
-                    wptr[i] = io_read16(disk->base_port + IDE_DATA);
-            }
-            else
-            {
-                if (bytes_per_sector == 512)
-                {
-                    read_sector_words_to(disk->base_port, tmp_sector_words);
-                    memcpy(dest, tmp_sector_words, 512);
-                }
-                else
-                {
-                    for (int i = 0; i < words_per_sector; ++i)
-                    {
-                        uint16_t w = io_read16(disk->base_port + IDE_DATA);
-                        dest[2 * i + 0] = (uint8_t)(w & 0xFF);
-                        dest[2 * i + 1] = (uint8_t)((w >> 8) & 0xFF);
-                    }
-                }
-            }
+            ide_pio_in(disk, dest);
+            dest += disk->sector_size;
         }
 
-        user_buf += (size_t)chunk * disk->sector_size;
-        remaining -= chunk;
         lba += chunk;
+        remaining -= chunk;
     }
 
     return IDE_OK;
@@ -592,80 +614,46 @@ int ide_write_sectors(ide_disk_t *disk, uint64_t lba, uint32_t count, const void
 
     ide_bind_self(disk); /* IRQ14 на текущее ядро */
 
-    const uint32_t max_per_op = 256;
-    const uint8_t *user_buf = (const uint8_t *)buffer;
+    const uint8_t *src = (const uint8_t *)buffer;
     uint32_t remaining = count;
     int used_lba48 = 0;
 
-    uint16_t tmp_sector_words[256];
-
     while (remaining)
     {
-        uint32_t chunk = remaining > max_per_op ? max_per_op : remaining;
+        uint32_t chunk = remaining > IDE_MAX_SECTORS_PER_CMD ? IDE_MAX_SECTORS_PER_CMD : remaining;
+
+        used_lba48 |= ide_issue(disk, lba, chunk, 1);
 
         for (uint32_t s = 0; s < chunk; ++s)
         {
-            uint64_t cur_lba = lba + (count - remaining) + s;
-
-            int use_lba48 = disk->supports_lba48 && (cur_lba > 0x0FFFFFFF);
-
-            if (use_lba48)
+            int rc;
+            if (s == 0)
             {
-                setup_lba48_regs(disk->base_port, disk->ctrl_port, cur_lba, 1, disk->drive);
-                io_write8(disk->base_port + IDE_COMMAND, IDE_CMD_WRITE_SECTORS_EXT);
-                used_lba48 = 1;
+                /* первый сектор: опрос */
+                rc = wait_bsy_clear(disk->base_port, disk->ctrl_port, IDE_TIMEOUT_LOOPS);
+                if (rc != IDE_OK)
+                    return rc;
+                rc = wait_drq_or_err(disk->base_port, disk->ctrl_port, IDE_TIMEOUT_LOOPS);
             }
             else
             {
-                uint32_t cur_lba32 = (uint32_t)cur_lba;
-                setup_lba28_regs(disk->base_port, disk->ctrl_port, cur_lba32, 1, disk->drive);
-                io_write8(disk->base_port + IDE_COMMAND, IDE_CMD_WRITE_SECTORS);
+                /* IRQ14 после предыдущего сектора */
+                rc = ide_wait_complete(disk, IDE_WAIT_DRQ, IDE_IRQ_WAKES);
             }
-
-            int rc = wait_bsy_clear(disk->base_port, disk->ctrl_port, IDE_TIMEOUT_LOOPS);
             if (rc != IDE_OK)
                 return rc;
 
-            rc = wait_drq_or_err(disk->base_port, disk->ctrl_port, IDE_TIMEOUT_LOOPS);
-            if (rc != IDE_OK)
-                return rc;
-
-            int bytes_per_sector = disk->sector_size;
-            int words_per_sector = bytes_per_sector / 2;
-            const uint8_t *src = user_buf + ((count - remaining) + s) * (size_t)bytes_per_sector;
-
-            if (is_aligned_2(src) && bytes_per_sector == 512)
-            {
-                const uint16_t *wptr = (const uint16_t *)src;
-                for (int i = 0; i < words_per_sector; ++i)
-                    io_write16(disk->base_port + IDE_DATA, wptr[i]);
-            }
-            else
-            {
-                if (bytes_per_sector == 512)
-                {
-                    memcpy(tmp_sector_words, src, 512);
-                    write_sector_words_from(disk->base_port, tmp_sector_words);
-                }
-                else
-                {
-                    for (int i = 0; i < words_per_sector; ++i)
-                    {
-                        uint16_t w = (uint16_t)src[2 * i] | ((uint16_t)src[2 * i + 1] << 8);
-                        io_write16(disk->base_port + IDE_DATA, w);
-                    }
-                }
-            }
-
-            /* ждём IRQ14: сектор записан */
-            rc = ide_wait_complete(disk, IDE_WAIT_DONE, IDE_IRQ_WAKES);
-            if (rc != IDE_OK)
-                return rc;
+            ide_pio_out(disk, src);
+            src += disk->sector_size;
         }
 
-        user_buf += (size_t)chunk * disk->sector_size;
-        remaining -= chunk;
+        /* ждём IRQ14: последний сектор записан */
+        int rc = ide_wait_complete(disk, IDE_WAIT_DONE, IDE_IRQ_WAKES);
+        if (rc != IDE_OK)
+            return rc;
+
         lba += chunk;
+        remaining -= chunk;
     }
 
     /* Flush cache */

@@ -13,7 +13,7 @@ void tlb_cpu_offline(void);
 /* Вызывать до записи CR3 и с IF=0 */
 void tlb_set_active_root(uint64_t root);
 
-/* Сброс [va, va+size] на всех ядрах, где загружен pml4 (0 — на всех);
+/* Сброс [va, va+size) на всех ядрах, где загружен pml4 (0 — на всех);
  * size == 0 — сбросить TLB целиком. Ждёт ack. */
 void tlb_flush_range(uint64_t root, uint64_t va, size_t size);
 

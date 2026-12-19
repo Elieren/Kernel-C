@@ -54,7 +54,7 @@ typedef struct
     uint32_t tone_freq;
 
     /* Буферы нумеруются подряд, буфер n лежит в ring[n % RING]:
-     * [head, tail] отданы кодеку, tail заполняется */
+     * [head, tail) отданы кодеку, tail заполняется */
     uint32_t head, tail;
     uint32_t fill; /* кадров в буфере tail */
     uint32_t frames[RING];

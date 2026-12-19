@@ -116,7 +116,7 @@ int user_str_len(const char *s, size_t cap)
 
 /* ── Учёт блоков задачи и безопасное снятие U/S ─────────────────────── */
 
-/* Пересекает ли байтовый диапазон [base, base+len] страницу [page, page+4K]. */
+/* Пересекает ли байтовый диапазон [base, base+len) страницу [page, page+4K). */
 static int range_hits_page(const void *base, size_t len, uint64_t page)
 {
     if (!base || len == 0)

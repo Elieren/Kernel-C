@@ -190,12 +190,57 @@ static uint32_t g_partition_sectors = 0; /* размер раздела в се�
 
 /* ===================== Низкоуровневый ввод-вывод ===================== */
 
+/* кэш секторов: прямое отображение, сквозная запись */
+#define SECTOR_CACHE_WAYS 64u /* степень двойки */
+
+static struct sector_cache_entry
+{
+    uint64_t lba; /* физический LBA */
+    uint8_t valid;
+    uint8_t data[BYTES_PER_SECTOR];
+} g_sector_cache[SECTOR_CACHE_WAYS];
+
+static void sector_cache_reset(void)
+{
+    for (uint32_t i = 0; i < SECTOR_CACHE_WAYS; ++i)
+        g_sector_cache[i].valid = 0;
+}
+
+static struct sector_cache_entry *sector_cache_slot(uint64_t lba)
+{
+    return &g_sector_cache[lba & (SECTOR_CACHE_WAYS - 1u)];
+}
+
 static int disk_read_sectors(uint64_t lba, uint32_t count, void *buffer)
 {
     if (!g_disk || !fs_initialized)
         return FS_ERR_NOT_INITIALIZED;
 
-    int rc = ide_read_sectors(g_disk, lba + g_partition_lba, count, buffer);
+    uint64_t phys = lba + g_partition_lba;
+
+    if (count == 1)
+    {
+        struct sector_cache_entry *e = sector_cache_slot(phys);
+        if (e->valid && e->lba == phys)
+        {
+            memcpy(buffer, e->data, BYTES_PER_SECTOR);
+            return FS_OK;
+        }
+
+        int rc = ide_read_sectors(g_disk, phys, 1, e->data);
+        if (rc != IDE_OK)
+        {
+            e->valid = 0; /* буфер мог быть записан частично */
+            return FS_ERR_DISK_IO;
+        }
+        e->lba = phys;
+        e->valid = 1;
+        memcpy(buffer, e->data, BYTES_PER_SECTOR);
+        return FS_OK;
+    }
+
+    /* большие чтения мимо кэша */
+    int rc = ide_read_sectors(g_disk, phys, count, buffer);
     if (rc != IDE_OK)
         return FS_ERR_DISK_IO;
 
@@ -207,7 +252,29 @@ static int disk_write_sectors(uint64_t lba, uint32_t count, const void *buffer)
     if (!g_disk || !fs_initialized)
         return FS_ERR_NOT_INITIALIZED;
 
-    int rc = ide_write_sectors(g_disk, lba + g_partition_lba, count, buffer);
+    uint64_t phys = lba + g_partition_lba;
+    int rc = ide_write_sectors(g_disk, phys, count, buffer);
+
+    /* обновляем кэш при успехе, иначе выбрасываем; длинная запись сектора в кэш не кладёт */
+    const uint8_t *src = (const uint8_t *)buffer;
+    for (uint32_t i = 0; i < count; ++i)
+    {
+        struct sector_cache_entry *e = sector_cache_slot(phys + i);
+        if (count == 1 && rc == IDE_OK)
+        {
+            memcpy(e->data, src, BYTES_PER_SECTOR);
+            e->lba = phys;
+            e->valid = 1;
+        }
+        else if (e->valid && e->lba == phys + i)
+        {
+            if (rc == IDE_OK)
+                memcpy(e->data, src + (size_t)i * BYTES_PER_SECTOR, BYTES_PER_SECTOR);
+            else
+                e->valid = 0;
+        }
+    }
+
     if (rc != IDE_OK)
         return FS_ERR_DISK_IO;
 
@@ -1059,6 +1126,7 @@ static int __fs_format(ide_disk_t *disk)
         return FS_ERR_INVALID_ARG;
 
     g_disk = disk;
+    sector_cache_reset();
     fs_initialized = 1;
     g_partition_lba = 0; /* superfloppy: том занимает весь диск с LBA 0 */
     g_partition_sectors = 0;
@@ -1082,6 +1150,7 @@ static int __fs_format_mbr(ide_disk_t *disk, uint32_t partition_start_lba)
         return FS_ERR_INVALID_ARG;
 
     g_disk = disk;
+    sector_cache_reset();
     fs_initialized = 1;
 
     uint32_t phys_sectors = (disk->total_sectors > 0xFFFFFFFFull) ? 0xFFFFFFFFu : (uint32_t)disk->total_sectors;
@@ -1126,6 +1195,7 @@ static int __fs_init(ide_disk_t *disk)
         return FS_ERR_INVALID_ARG;
 
     g_disk = disk;
+    sector_cache_reset();
     fs_initialized = 1;
     g_partition_lba = 0;
     g_partition_sectors = 0;
@@ -1605,22 +1675,43 @@ static int __fs_read(uint16_t first_cluster, void *buf, size_t size)
 
     while (cur >= 2 && cur < g_fat_entry_count && done < size)
     {
-        uint64_t base_lba = cluster_to_lba(cur);
-        for (uint32_t s = 0; s < g_sectors_per_cluster && done < size; ++s)
+        /* подряд идущие кластеры — одной командой */
+        size_t want_clusters = (size - done + g_bytes_per_cluster - 1u) / g_bytes_per_cluster;
+        uint16_t last = cur;
+        size_t run_clusters = 1;
+        while (run_clusters < want_clusters &&
+               (uint32_t)last + 1u < g_fat_entry_count &&
+               fat_table[last] == (uint16_t)(last + 1u))
         {
-            int rc = disk_read_sectors(base_lba + s, 1, sector_buf);
-            if (rc != FS_OK)
-                return rc;
-
-            size_t to_copy = size - done;
-            if (to_copy > BYTES_PER_SECTOR)
-                to_copy = BYTES_PER_SECTOR;
-
-            memcpy(out + done, sector_buf, to_copy);
-            done += to_copy;
+            last++;
+            run_clusters++;
         }
 
-        uint16_t nxt = fat_table[cur];
+        size_t chunk = size - done;
+        if (chunk > run_clusters * g_bytes_per_cluster)
+            chunk = run_clusters * g_bytes_per_cluster;
+
+        uint64_t base_lba = cluster_to_lba(cur);
+        uint32_t full = (uint32_t)(chunk / BYTES_PER_SECTOR);
+        size_t tail = chunk % BYTES_PER_SECTOR;
+
+        if (full)
+        {
+            int rc = disk_read_sectors(base_lba, full, out + done);
+            if (rc != FS_OK)
+                return rc;
+            done += (size_t)full * BYTES_PER_SECTOR;
+        }
+        if (tail)
+        {
+            int rc = disk_read_sectors(base_lba + full, 1, sector_buf);
+            if (rc != FS_OK)
+                return rc;
+            memcpy(out + done, sector_buf, tail);
+            done += tail;
+        }
+
+        uint16_t nxt = fat_table[last];
         if (nxt == FAT_FREE || nxt >= FAT_EOC_MIN)
             break;
         cur = nxt;
@@ -1645,24 +1736,28 @@ static int __fs_write(uint16_t first_cluster, const void *buf, size_t size)
     {
         uint64_t base_lba = cluster_to_lba(cur);
 
-        for (uint32_t s = 0; s < g_sectors_per_cluster && written < size; ++s)
-        {
-            size_t to_write = size - written;
-            if (to_write >= BYTES_PER_SECTOR)
-            {
-                memcpy(sector_buf, data + written, BYTES_PER_SECTOR);
-                to_write = BYTES_PER_SECTOR;
-            }
-            else
-            {
-                memcpy(sector_buf, data + written, to_write);
-                memset(sector_buf + to_write, 0, BYTES_PER_SECTOR - to_write);
-            }
+        /* целые сектора одной командой, хвост — отдельно */
+        uint32_t full = (uint32_t)((size - written) / BYTES_PER_SECTOR);
+        if (full > g_sectors_per_cluster)
+            full = g_sectors_per_cluster;
 
-            int rc = disk_write_sectors(base_lba + s, 1, sector_buf);
+        if (full)
+        {
+            int rc = disk_write_sectors(base_lba, full, data + written);
             if (rc != FS_OK)
                 return rc;
+            written += (size_t)full * BYTES_PER_SECTOR;
+        }
 
+        if (full < g_sectors_per_cluster && written < size)
+        {
+            size_t to_write = size - written;
+            memcpy(sector_buf, data + written, to_write);
+            memset(sector_buf + to_write, 0, BYTES_PER_SECTOR - to_write);
+
+            int rc = disk_write_sectors(base_lba + full, 1, sector_buf);
+            if (rc != FS_OK)
+                return rc;
             written += to_write;
         }
 

@@ -222,6 +222,12 @@ uintptr_t syscall_handler(const struct syscall_regs *regs)
         return 0;
     case SYSCALL_TASK_STOP:
         return (uintptr_t)task_stop((int)regs->rdi);
+    case SYSCALL_WAIT_IRQ:
+        /* до BKL: со спящим BKL остальные ядра встанут на спинлоке */
+        task_kill_defer_begin();
+        task_wait_irq();
+        task_kill_defer_end();
+        return 0;
     case SYSCALL_POWER_OFF:
     case SYSCALL_REBOOT:
         /* fsd ждём до захвата BKL */
