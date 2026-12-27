@@ -10,6 +10,7 @@ extern schedule_from_isr
 
 isr_ide:
     SWAPGS_IF_USER 8
+    SANITIZE_FLAGS
     push rax
     push rcx
     push rdx
@@ -58,6 +59,7 @@ isr_ide:
     pop rcx
     pop rax
 
+    IRETQ_USER_RSP_CHECK
     SWAPGS_IF_USER 8
     iretq
 

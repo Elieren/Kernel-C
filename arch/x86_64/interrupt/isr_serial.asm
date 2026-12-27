@@ -8,6 +8,7 @@ extern uart16550_irq_handler
 global isr_serial%1
 isr_serial%1:
     SWAPGS_IF_USER 8
+    SANITIZE_FLAGS
     push rax
     push rbx
     push rcx
@@ -43,6 +44,7 @@ isr_serial%1:
     pop rbx
     pop rax
 
+    IRETQ_USER_RSP_CHECK
     SWAPGS_IF_USER 8
     iretq
 %endmacro

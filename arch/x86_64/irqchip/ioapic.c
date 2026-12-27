@@ -1,7 +1,8 @@
 /* ioapic.c — минимальный драйвер I/O APIC (выбор ядра-получателя для IRQ). */
 #include <asm/ioapic.h>
 #include <asm/acpi.h>
-#include "mm/paging/paging.h"
+#include "mm/mmio/mmio.h"
+#include "mm/layout.h"
 
 #define IOAPIC_REGSEL 0x00
 #define IOAPIC_WIN 0x10
@@ -83,7 +84,10 @@ bool ioapic_init(void)
             continue;
 
         ioapic_t *io = &g_io[g_io_count];
-        io->base = (volatile uint8_t *)(uintptr_t)addr; /* identity-mapped */
+        /* регистры MMIO, атрибут UC */
+        io->base = (volatile uint8_t *)mmio_map(addr, PAGE_SIZE, MMIO_UC);
+        if (!io->base)
+            continue;
         io->gsi_base = a->ioapics[i].gsi_base;
 
         uint32_t ver = io_read(io, IOAPIC_REG_VER);
@@ -91,8 +95,6 @@ bool ioapic_init(void)
             continue;
         io->entries = ((ver >> 16) & 0xFFu) + 1u;
 
-        /* доступ под CR3 user-задачи */
-        paging_reserve_kernel_mmio(addr, 4096);
         g_io_count++;
     }
 

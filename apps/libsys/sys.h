@@ -118,6 +118,28 @@ static inline void sys_print_double(double value, int precision)
 static inline void *sys_malloc(size_t n) { return (void *)SYS1(SYSCALL_MALLOC, n); }
 static inline void sys_free(void *p) { SYS1(SYSCALL_FREE, p); }
 static inline void sys_kmalloc_stats(void *buf) { SYS1(SYSCALL_KMALLOC_STATS, buf); }
+/* статистика pmm; 0 — буфер записан, -1 — не целиком в user-страницах с правом записи */
+static inline int sys_pmm_stats(void *buf) { return (int)SYS1(SYSCALL_PMM_STATS, buf); }
+
+/* memory-syscall'ы: brk/mmap возвращают адрес или SYS_ERR, остальные — 0 или SYS_ERR */
+#ifndef SYS_ERR
+#define SYS_ERR ((long)-1) /* отказ memory-syscall'ов */
+#endif
+
+static inline long sys_brk(uintptr_t addr) { return SYS1(SYSCALL_BRK, addr); }
+static inline long sys_mmap(uintptr_t addr_hint, size_t len, int prot)
+{
+    return SYS3(SYSCALL_MMAP, addr_hint, len, prot);
+}
+static inline long sys_munmap(uintptr_t addr, size_t len)
+{
+    return SYS2(SYSCALL_MUNMAP, addr, len);
+}
+static inline long sys_mprotect(uintptr_t addr, size_t len, int prot)
+{
+    return SYS3(SYSCALL_MPROTECT, addr, len, prot);
+}
+static inline int sys_mm_info(mm_info_t *st) { return (int)SYS1(SYSCALL_MM_INFO, st); }
 
 /* Процессы и питание */
 static inline unsigned long sys_task_create(const char *cmd) { return SYS1(SYSCALL_TASK_CREATE, cmd); }
@@ -126,6 +148,26 @@ static inline void sys_set_foreground(unsigned long pid) { SYS1(SYSCALL_SET_FORE
 static inline void sys_throw_exception(int code, const char *msg) { SYS2(THROW_AN_EXCEPTION, code, msg); }
 static inline void sys_power_off(void) { SYS0(SYSCALL_POWER_OFF); }
 static inline void sys_reboot(void) { SYS0(SYSCALL_REBOOT); }
+
+/* >0 — pid ребёнка в родителе, 0 — в ребёнке, <0 — отказ */
+static inline long sys_fork(void) { return SYS0(SYSCALL_FORK); }
+/* при успехе не возвращается; <0 — отказ, старый образ цел */
+static inline long sys_exec(const char *cmdline) { return SYS1(SYSCALL_EXEC, cmdline); }
+/* ждёт ребёнка: pid или <0; status — код выхода */
+static inline long sys_wait(int pid, int *status) { return SYS2(SYSCALL_WAIT, pid, status); }
+static inline long sys_getpid(void) { return SYS0(SYSCALL_GETPID); }
+/* дождаться, пока планировщик освободит зомби */
+static inline void sys_reap_zombies(void) { SYS0(SYSCALL_REAP_ZOMBIES); }
+
+/* список задач и VMA (pid 0 — своё адресное пространство); n или SYS_ERR */
+static inline long sys_proc_list(proc_info_t *buf, size_t max)
+{
+    return SYS2(SYSCALL_PROC_LIST, buf, max);
+}
+static inline long sys_vma_list(int pid, vma_info_t *buf, size_t max)
+{
+    return SYS3(SYSCALL_VMA_LIST, pid, buf, max);
+}
 
 static inline __attribute__((noreturn)) void sys_exit(int code)
 {

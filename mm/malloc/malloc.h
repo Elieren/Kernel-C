@@ -2,7 +2,10 @@
 #define KERNEL_MALLOC_H
 
 #include <stddef.h>
+#include <stdint.h>
 #include "lib/string/string.h"
+
+/* Куча ядра: чанки из pmm, malloc_pages, vmalloc */
 
 /* структура статистики */
 typedef struct
@@ -23,8 +26,7 @@ void *malloc(size_t size);
 void free(void *ptr);
 void *realloc(void *ptr, size_t new_size);
 
-/* Блок из npages страниц: выровнен по странице, обнулён, страницу не делит ни с кем.
- * Для памяти, отдаваемой в ring-3. Освобождается через free(). NULL при нехватке места. */
+/* Блок из npages страниц pmm; заголовок в отдельной supervisor-странице */
 void *malloc_pages(size_t npages);
 void get_kmalloc_stats(kmalloc_stats_t *st);
 size_t malloc_usable_size(void *ptr);

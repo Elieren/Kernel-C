@@ -69,16 +69,16 @@ static long mouse_read(vfs_file_t *f, void *buf, size_t size)
     mouse_clear_events();
     restore_flags(flags);
 
-    mouse_report_t r = {
-        .x = st.x,
-        .y = st.y,
-        .buttons = (st.left_button ? MOUSE_LEFT : 0) | (st.right_button ? MOUSE_RIGHT : 0) |
-                   (st.middle_button ? MOUSE_MIDDLE : 0),
-        .pressed = (st.left_pressed ? MOUSE_LEFT : 0) | (st.right_pressed ? MOUSE_RIGHT : 0) |
-                   (st.middle_pressed ? MOUSE_MIDDLE : 0),
-        .released = (st.left_released ? MOUSE_LEFT : 0) | (st.right_released ? MOUSE_RIGHT : 0) |
-                    (st.middle_released ? MOUSE_MIDDLE : 0),
-    };
+    mouse_report_t r;
+    memset(&r, 0, sizeof(r)); /* байт выравнивания уходит в ring 3 */
+    r.x = st.x;
+    r.y = st.y;
+    r.buttons = (st.left_button ? MOUSE_LEFT : 0) | (st.right_button ? MOUSE_RIGHT : 0) |
+                (st.middle_button ? MOUSE_MIDDLE : 0);
+    r.pressed = (st.left_pressed ? MOUSE_LEFT : 0) | (st.right_pressed ? MOUSE_RIGHT : 0) |
+                (st.middle_pressed ? MOUSE_MIDDLE : 0);
+    r.released = (st.left_released ? MOUSE_LEFT : 0) | (st.right_released ? MOUSE_RIGHT : 0) |
+                 (st.middle_released ? MOUSE_MIDDLE : 0);
     return read_struct(buf, size, &r, sizeof(r));
 }
 

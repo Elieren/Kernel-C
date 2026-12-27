@@ -571,7 +571,7 @@ int ide_read_sectors(ide_disk_t *disk, uint64_t lba, uint32_t count, void *buffe
     if (!disk || !buffer || count == 0)
         return IDE_ERR_INVALID;
 
-    if (disk->total_sectors && lba > disk->total_sectors - (uint64_t)count)
+    if (disk->total_sectors && (lba > disk->total_sectors || (uint64_t)count > disk->total_sectors - lba))
         return IDE_ERR_INVALID;
 
     ide_bind_self(disk); /* IRQ14 на текущее ядро */
@@ -609,7 +609,7 @@ int ide_write_sectors(ide_disk_t *disk, uint64_t lba, uint32_t count, const void
     if (!disk || !buffer || count == 0)
         return IDE_ERR_INVALID;
 
-    if (disk->total_sectors && lba > disk->total_sectors - (uint64_t)count)
+    if (disk->total_sectors && (lba > disk->total_sectors || (uint64_t)count > disk->total_sectors - lba))
         return IDE_ERR_INVALID;
 
     ide_bind_self(disk); /* IRQ14 на текущее ядро */

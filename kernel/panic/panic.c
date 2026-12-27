@@ -8,6 +8,7 @@
 #include "drivers/input/keyboard/keyboard.h"
 #include "kernel/syscall/syscall.h"
 #include "lib/string/string.h"
+#include "lib/sync/spinlock/spinlock.h"
 #include "lib/graphics/formatting/formatting.h"
 #include <stdint.h>
 #include <stdbool.h>
@@ -540,6 +541,9 @@ int panic(const char *error_msg, bool do_reboot, bool can_continue)
 
             if (flags & 0x200)
                 local_irq_enable();
+
+            /* Паника из-под BKL: освободить BKL/preempt до task_stop(self). */
+            bkl_release_if_held_current();
 
             task_stop(current_task_pid);
         }

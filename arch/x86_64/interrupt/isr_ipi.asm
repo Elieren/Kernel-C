@@ -9,6 +9,7 @@ global isr_ipi_halt
 isr_ipi_halt:
     cli
     SWAPGS_IF_USER 8
+    SANITIZE_FLAGS
     and rsp, -16
     call smp_ipi_halt_handler
 .dead:
@@ -21,6 +22,7 @@ extern tlb_ipi_handler
 global isr_ipi_tlb
 isr_ipi_tlb:
     SWAPGS_IF_USER 8
+    SANITIZE_FLAGS
     push rax
     push rcx
     push rdx
@@ -43,6 +45,7 @@ isr_ipi_tlb:
     pop rcx
     pop rax
     
+    IRETQ_USER_RSP_CHECK
     SWAPGS_IF_USER 8
     iretq
 

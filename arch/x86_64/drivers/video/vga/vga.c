@@ -1,7 +1,13 @@
 #include "vga.h"
 #include <asm/io.h>
+#include "mm/layout.h"
+#include <stdint.h>
 
-#define VGA_BUF ((uint8_t *)0xB8000)
+/* VGA-буфер через direct map */
+static inline uint8_t *vga_buf(void)
+{
+    return (uint8_t *)phys_to_virt(0xB8000);
+}
 #define VGA_WIDTH 80
 #define VGA_HEIGHT 25
 #define VGA_CTRL 0x3D4
@@ -74,7 +80,7 @@ static inline uint8_t make_color(uint8_t fg, uint8_t bg)
 /* Текстовая очистка: пробел + чёрный-на-чёрном, курсор в (0,0) */
 static void vga_clean_screen(void)
 {
-    uint8_t *vid = VGA_BUF;
+    uint8_t *vid = vga_buf();
     uint8_t attr = make_color(BLACK, BLACK);
 
     for (unsigned int i = 0; i < VGA_WIDTH * VGA_HEIGHT * 2; i += 2)
@@ -92,7 +98,7 @@ static void vga_clean_screen(void)
    Весь экран заполняется пробелами с этим фоном.                    */
 static void vga_clear(uint32_t color)
 {
-    uint8_t *vid = VGA_BUF;
+    uint8_t *vid = vga_buf();
     uint8_t bg = rgb_to_vga(color);
     uint8_t attr = make_color(bg, bg); /* fg == bg → пробел "невидим" */
 
@@ -106,7 +112,7 @@ static void vga_clear(uint32_t color)
 // простая функция прокрутки экрана
 static void vga_scroll(void)
 {
-    uint16_t *vid = (uint16_t *)VGA_BUF;
+    uint16_t *vid = (uint16_t *)vga_buf();
 
     // сдвигаем всё вверх на одну строку
     for (int i = 0; i < (VGA_HEIGHT - 1) * VGA_WIDTH; i++)
@@ -133,7 +139,7 @@ static void vga_print_char_position(char c, uint32_t x, uint32_t y, uint32_t col
     if (x >= VGA_WIDTH || y >= VGA_HEIGHT)
         return;
 
-    uint8_t *vid = VGA_BUF;
+    uint8_t *vid = vga_buf();
     uint8_t fg = rgb_to_vga(color);
     uint8_t attr = make_color(fg, BLACK);
 
@@ -146,7 +152,7 @@ static void vga_print_char_position(char c, uint32_t x, uint32_t y, uint32_t col
 
 static void vga_print_char(char c, uint32_t color)
 {
-    uint8_t *vid = VGA_BUF;
+    uint8_t *vid = vga_buf();
     uint8_t fg = rgb_to_vga(color);
     uint8_t attr = make_color(fg, BLACK);
 
@@ -192,7 +198,7 @@ static void vga_print_string_position(const char *str, uint32_t x, uint32_t y, u
     if (!str || x >= VGA_WIDTH || y >= VGA_HEIGHT)
         return;
 
-    uint8_t *vid = VGA_BUF;
+    uint8_t *vid = vga_buf();
     unsigned int offset = (y * VGA_WIDTH + x) * 2;
     uint8_t fg = rgb_to_vga(color);
     uint8_t attr = make_color(fg, BLACK);
@@ -244,11 +250,10 @@ static void vga_backspace(uint32_t n)
     {
         if (x == 0)
         {
-            if (y > 0)
-            {
-                y--;
-                x = VGA_WIDTH - 1;
-            }
+            if (y == 0)
+                break;                 /* в самом начале — не крутим n раз */
+            y--;
+            x = VGA_WIDTH - 1;
         }
         else
         {
@@ -257,7 +262,7 @@ static void vga_backspace(uint32_t n)
 
         // Стереть символ на месте
         unsigned int offset = (y * VGA_WIDTH + x) * 2;
-        uint8_t *vid = VGA_BUF;
+        uint8_t *vid = vga_buf();
         vid[offset] = ' ';
         vid[offset + 1] = make_color(BLACK, BLACK);
     }

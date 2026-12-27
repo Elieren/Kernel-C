@@ -2,9 +2,29 @@
 #include "kernel/sched/multitask/multitask.h"
 #include "lib/string/string.h"
 #include "lib/sync/spinlock/spinlock.h"
+#include "mm/malloc/malloc.h"
+#include "mm/layout.h"
+#include "mm/uaccess/uaccess.h"
+#include "kernel/panic/panic.h"
 
 /* VFS локов не берёт: таблица монтирования неизменяема, дескрипторы и cwd
  * принадлежат задаче. fatfs синхронизируется через fsd, devfs идёт под BKL. */
+
+/* указатель из user-диапазона в VFS — panic */
+static void vfs_user_pointer_panic(const void *p, size_t len, const char *what)
+{
+    (void)p;
+    (void)len;
+    (void)what;
+    panic("VFS_USER_POINTER", false, false);
+}
+
+static inline void vfs_kptr_check(const void *p, size_t len, const char *what)
+{
+    if (p && is_user_addr((uint64_t)(uintptr_t)p) && !ua_is_kernel_buf(p, len))
+        vfs_user_pointer_panic(p, len, what);
+}
+
 
 /* Точки монтирования, от частной к общей; "" — корень */
 static const struct
@@ -97,54 +117,83 @@ static vfs_file_t *get_file(int fd)
 {
     if (fd < 0 || fd >= VFS_MAX_FDS)
         return NULL;
-    vfs_file_t *f = &get_current_task()->fds[fd];
-    return f->ops ? f : NULL;
+    vfs_file_t *f = get_current_task()->fds[fd];
+    return (f && f->ops) ? f : NULL;
+}
+
+void vfs_file_ref(vfs_file_t *f)
+{
+    if (f)
+        __atomic_add_fetch(&f->refs, 1, __ATOMIC_RELAXED);
+}
+
+/* Отпустить ссылку на описание; последняя освобождает backend и структуру (без сна). */
+void vfs_file_put(vfs_file_t *f)
+{
+    if (!f)
+        return;
+    if (__atomic_sub_fetch(&f->refs, 1, __ATOMIC_ACQ_REL) != 0)
+        return;
+
+    if (f->ops && f->ops->close)
+        f->ops->close(f);
+    free(f);
 }
 
 int vfs_open(const char *path, int flags)
 {
     char abs[VFS_PATH_MAX];
     const char *rel;
-    vfs_file_t f = {.flags = flags};
+
+    vfs_kptr_check(path, 1, "open.path");
 
     if ((flags & O_ACCMODE) == O_ACCMODE)
         return VFS_ERR_INVAL;
 
+    task_t *cur = get_current_task();
     int fd = 0;
-    while (fd < VFS_MAX_FDS && get_file(fd))
+    while (fd < VFS_MAX_FDS && cur->fds[fd])
         fd++;
     if (fd == VFS_MAX_FDS)
         return VFS_ERR_NOSPC;
 
-    int rc = resolve(path, abs, &f.ops, &f.bkl, &rel);
-    if (rc == VFS_OK)
-        rc = BACKEND_CALL(f.bkl, f.ops->open(&f, rel, flags));
-    if (rc != VFS_OK)
-        return rc;
+    vfs_file_t *f = (vfs_file_t *)malloc(sizeof(*f));
+    if (!f)
+        return VFS_ERR_NOSPC;
+    memset(f, 0, sizeof(*f));
+    f->flags = flags;
+    f->refs = 1;
 
-    get_current_task()->fds[fd] = f;
+    int rc = resolve(path, abs, &f->ops, &f->bkl, &rel);
+    if (rc == VFS_OK)
+        rc = BACKEND_CALL(f->bkl, f->ops->open(f, rel, flags));
+    if (rc != VFS_OK)
+    {
+        free(f);
+        return rc;
+    }
+
+    cur->fds[fd] = f;
     return fd;
 }
 
 int vfs_close(int fd)
 {
-    vfs_file_t *f = get_file(fd);
+    task_t *cur = get_current_task();
+    if (fd < 0 || fd >= VFS_MAX_FDS)
+        return VFS_ERR_BADF;
+    vfs_file_t *f = cur->fds[fd];
     if (!f)
         return VFS_ERR_BADF;
 
-    if (f->ops->close)
-    {
-        unsigned long fl = f->bkl ? bkl_lock_irqsave() : 0;
-        f->ops->close(f);
-        if (f->bkl)
-            bkl_unlock_irqrestore(fl);
-    }
-    f->ops = NULL;
+    cur->fds[fd] = NULL;
+    vfs_file_put(f);
     return VFS_OK;
 }
 
 long vfs_read(int fd, void *buf, size_t size)
 {
+    vfs_kptr_check(buf, size, "read.buf");
     vfs_file_t *f = get_file(fd);
     if (!f || (f->flags & O_ACCMODE) == O_WRONLY)
         return VFS_ERR_BADF;
@@ -155,6 +204,7 @@ long vfs_read(int fd, void *buf, size_t size)
 
 long vfs_write(int fd, const void *buf, size_t size)
 {
+    vfs_kptr_check(buf, size, "write.buf");
     vfs_file_t *f = get_file(fd);
     if (!f || (f->flags & O_ACCMODE) == O_RDONLY)
         return VFS_ERR_BADF;
@@ -179,6 +229,7 @@ long vfs_ioctl(int fd, uint32_t cmd, uintptr_t arg)
 
 int vfs_readdir(int fd, vfs_dirent_t *out)
 {
+    vfs_kptr_check(out, sizeof(*out), "readdir.out");
     vfs_file_t *f = get_file(fd);
     if (!f)
         return VFS_ERR_BADF;
@@ -195,6 +246,9 @@ int vfs_stat(const char *path, vfs_stat_t *out)
     const char *rel;
     uint8_t bkl;
 
+    vfs_kptr_check(path, 1, "stat.path");
+    vfs_kptr_check(out, sizeof(*out), "stat.out");
+
     int rc = resolve(path, abs, &ops, &bkl, &rel);
     return rc != VFS_OK ? rc : BACKEND_CALL(bkl, ops->stat(rel, out));
 }
@@ -205,6 +259,8 @@ int vfs_mkdir(const char *path)
     const vfs_ops_t *ops;
     const char *rel;
     uint8_t bkl;
+
+    vfs_kptr_check(path, 1, "mkdir.path");
 
     int rc = resolve(path, abs, &ops, &bkl, &rel);
     if (rc != VFS_OK)
@@ -219,6 +275,8 @@ int vfs_unlink(const char *path)
     const char *rel;
     uint8_t bkl;
 
+    vfs_kptr_check(path, 1, "unlink.path");
+
     int rc = resolve(path, abs, &ops, &bkl, &rel);
     if (rc != VFS_OK)
         return rc;
@@ -229,6 +287,8 @@ int vfs_chdir(const char *path)
 {
     char abs[VFS_PATH_MAX];
     vfs_stat_t st;
+
+    vfs_kptr_check(path, 1, "chdir.path");
 
     int rc = vfs_stat(path, &st);
     if (rc != VFS_OK)
@@ -244,6 +304,8 @@ int vfs_chdir(const char *path)
 
 int vfs_getcwd(char *buf, size_t size)
 {
+    vfs_kptr_check(buf, size, "getcwd.buf");
+
     const char *cwd = get_current_task()->cwd;
     if (!cwd[0])
         cwd = "/"; /* задачи ядра: cwd не задавался */
@@ -262,19 +324,81 @@ void *vfs_load(const char *path, size_t *size)
     const char *rel;
     uint8_t bkl;
 
+    vfs_kptr_check(path, 1, "load.path");
+    vfs_kptr_check(size, sizeof(*size), "load.size");
+
     if (resolve(path, abs, &ops, &bkl, &rel) != VFS_OK || !ops->load)
         return NULL;
     return BACKEND_CALL(bkl, ops->load(rel, size));
 }
 
-void vfs_init_stdio(task_t *t)
+int vfs_stdio_alloc(vfs_file_t *out[3])
 {
     for (int fd = 0; fd < 3; fd++)
+        out[fd] = NULL;
+
+    for (int fd = 0; fd < 3; fd++)
     {
-        vfs_file_t *f = &t->fds[fd];
+        vfs_file_t *f = (vfs_file_t *)malloc(sizeof(*f));
+        if (!f)
+        {
+            for (int i = 0; i < fd; i++)
+                vfs_file_put(out[i]);
+            return VFS_ERR_NOSPC;
+        }
+        memset(f, 0, sizeof(*f));
+        f->refs = 1;
         f->ops = &devfs_ops;
         f->bkl = 1;
         f->flags = fd ? O_WRONLY : O_RDONLY;
-        devfs_ops.open(f, "console", f->flags);
+        int rc = devfs_ops.open(f, "console", f->flags);
+        if (rc != VFS_OK)
+        {
+            free(f);
+            for (int i = 0; i < fd; i++)
+                vfs_file_put(out[i]);
+            return rc;
+        }
+        out[fd] = f;
+    }
+    return VFS_OK;
+}
+
+void vfs_stdio_install(task_t *t, vfs_file_t *out[3])
+{
+    for (int fd = 0; fd < 3; fd++)
+    {
+        t->fds[fd] = out[fd];
+        out[fd] = NULL;
+    }
+}
+
+int vfs_init_stdio(task_t *t)
+{
+    vfs_file_t *nf[3];
+    int rc = vfs_stdio_alloc(nf);
+    if (rc != VFS_OK)
+        return rc; /* старые fds не тронуты */
+
+    for (int fd = 0; fd < 3; fd++)
+    {
+        vfs_file_t *old = t->fds[fd];
+        t->fds[fd] = nf[fd];
+        nf[fd] = NULL;
+        vfs_file_put(old);
+    }
+    return VFS_OK;
+}
+
+void vfs_close_all(task_t *t)
+{
+    if (!t)
+        return;
+    for (int fd = 0; fd < VFS_MAX_FDS; fd++)
+    {
+        vfs_file_t *f = __atomic_exchange_n(&t->fds[fd], (vfs_file_t *)NULL,
+                                            __ATOMIC_ACQ_REL);
+        if (f)
+            vfs_file_put(f);
     }
 }

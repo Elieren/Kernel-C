@@ -4,8 +4,7 @@
 #include <stdint.h>
 #include <stddef.h>
 
-/* Верхняя граница user-адресов (нижняя каноническая половина). */
-#define USER_TOP 0x0000800000000000ULL
+#include "mm/layout.h"
 
 /* 1, если [uaddr, uaddr+len) целиком в user-страницах задачи. */
 int user_range_ok(uint64_t *pml4, uint64_t uaddr, size_t len);
@@ -19,30 +18,25 @@ int user_range_ok_current_write(uint64_t uaddr, size_t len);
 
 /* Длина строки в user-памяти текущей задачи (без '\0'); -1, если нет
    '\0' в пределах cap или байты выходят за user-страницы. */
-int user_str_len(const char *s, size_t cap);
+int user_strlen(const char *s, size_t cap);
 
-/* ── Учёт блоков кучи, выданных через SYSCALL_MALLOC ─────────────────────
-   Страницы выдаются по 4 KiB, а блоки malloc делят их друг с другом и с
-   образом/стеком, поэтому ядро помнит блоки задачи и снимает U/S только
-   с полностью освободившихся страниц. Таблица хранит лишь числа. */
-#define USER_ALLOC_MAX 256
+/* Копирование между ядром и user-памятью. */
+#define UACCESS_OK     0
+#define UACCESS_EFAULT (-14) /* нечитаемый/незаписываемый user-адрес */
 
-typedef struct user_alloc
-{
-   void *ptr;   /* NULL — слот свободен */
-   size_t size; /* payload в байтах */
-} user_alloc_t;
+/* Скопировать n байт из user в ядро. 0 — успех, UACCESS_EFAULT — ошибка; при ошибке допустима частичная копия. Буфер ядра копируется напрямую. */
+int copy_from_user(void *dst_kernel, const void *src_user, size_t n);
 
-struct task;
+/* Скопировать n байт из ядра в user (правила те же, что у copy_from_user). */
+int copy_to_user(void *dst_user, const void *src_kernel, size_t n);
 
-/* Слот с данным ptr или NULL. */
-user_alloc_t *user_alloc_find(struct task *t, const void *ptr);
+/* Скопировать строку из user в буфер ядра, не более cap-1 байт + '\0'.
+   Возвращает длину (без '\0'), либо UACCESS_EFAULT, если нет '\0' в пределах
+   cap или байты вышли за доступные user-страницы. */
+int strncpy_from_user(char *dst_kernel, const char *src_user, size_t cap);
 
-/* Свободный слот или NULL, если таблица заполнена. */
-user_alloc_t *user_alloc_slot(struct task *t);
+/* 1, если [p, p+len) — память ядра, 0 — user-адрес или мусор. */
+int ua_is_kernel_buf(const void *p, size_t len);
 
-/* Снять U/S со страниц [addr, addr+size), не занятых образом, стеком и
-   другими блоками. Вызывать после удаления блока из таблицы. */
-void user_pages_release(struct task *t, const void *addr, size_t size);
 
 #endif

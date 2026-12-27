@@ -13,6 +13,7 @@ extern lapic_eoi
 
 isr_lapic_timer:
     SWAPGS_IF_USER 8
+    SANITIZE_FLAGS
     push rax
     push rcx
     push rdx
@@ -61,6 +62,7 @@ isr_lapic_timer:
     pop rax
 
     ; CS нового кадра: после переключения задач кольцо может быть другим
+    IRETQ_USER_RSP_CHECK
     SWAPGS_IF_USER 8
     iretq
 

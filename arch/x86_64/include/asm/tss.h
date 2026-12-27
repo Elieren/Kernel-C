@@ -50,7 +50,11 @@ void tss_update_rsp0(uint64_t rsp0);
 
 void tss_set_rsp0_for_cpu(uint32_t cpu, uint64_t rsp0);
 
-/* IST-стеки AP, вызывает BSP до запуска ядра (у cpu 0 статические) */
+/* IST-стеки: BSP до vmalloc_init — статический блок, после — guarded;
+   AP — сразу guarded (вызывает BSP до SIPI). */
 bool tss_alloc_ist_stacks(uint32_t cpu);
+
+/* Перевести IST-стеки BSP в guarded (после vmalloc_init, до sti). */
+void tss_ist_guarded_init(void);
 
 #endif

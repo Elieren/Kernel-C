@@ -15,8 +15,13 @@
 #include "lib/graphics/formatting/formatting.h"
 #include "lib/sync/spinlock/spinlock.h"
 #include "kernel/sched/multitask/multitask.h"
+#include "kernel/panic/panic.h"
 #include "mm/paging/paging.h"
 #include "mm/malloc/malloc.h"
+#include "mm/pmm/pmm.h"
+#include "mm/layout.h"
+#include "mm/mmio/mmio.h"
+#include "mm/vmalloc/vmalloc.h"
 
 #define IA32_GS_BASE 0xC0000101
 #define IA32_KERNEL_GS_BASE 0xC0000102
@@ -32,6 +37,8 @@ extern uint64_t ap_stack_slot;
 extern uint64_t ap_entry_slot;
 extern uint64_t ap_index_slot;
 extern uint32_t ap_claim_slot;
+/* статическая PDPT для низкой identity AP */
+extern char ap_boot_pdpt_low[];
 
 extern void ap_entry64(void);
 extern void reload_cs_kernel(void);
@@ -50,15 +57,26 @@ static volatile int g_smp_gs_ready = 0;
 static uint32_t g_apic_ids[SMP_MAX_CPUS];
 static uint64_t g_lapic_base = 0;
 
-/* Стеки AP выделяет BSP из кучи до отправки SIPI, только для существующих ядер */
+/* стеки AP: адрес области с guard-страницей */
 static uint8_t *g_ap_stack[SMP_MAX_CPUS];
+
+static inline uint8_t *ap_stack_top(uint32_t i)
+{
+    return g_ap_stack[i]
+               ? (uint8_t *)((uintptr_t)g_ap_stack[i] + PAGE_SIZE + AP_STACK_SIZE)
+               : NULL;
+}
+
+/* физический адрес общей таблицы AP (< 4 ГиБ) */
+static uint64_t g_ap_pml4_pa = 0;
 
 static void online_set(uint32_t cpu)
 {
     __atomic_fetch_or(&g_online_bits[cpu / 32], 1u << (cpu % 32), __ATOMIC_SEQ_CST);
 }
 
-static inline uint64_t slot_addr(uint64_t base, void *sym)
+/* физический адрес слота в блоке трамплина */
+static inline uint64_t slot_phys(uint64_t base, void *sym)
 {
     return base + (uint64_t)((char *)sym - ap_trampoline_start);
 }
@@ -190,8 +208,7 @@ void ap_main(uint32_t cpu_index)
     /* Свой TSS. tss_init_cpu() ставит rsp0 на стек BSP — сразу переводим на
      * стек AP, иначе первый IPI испортит стек BSP. */
     tss_init_cpu(cpu_index);
-    tss_set_rsp0_for_cpu(cpu_index,
-                         (uint64_t)(uintptr_t)(g_ap_stack[cpu_index] + AP_STACK_SIZE));
+    tss_set_rsp0_for_cpu(cpu_index, (uint64_t)(uintptr_t)ap_stack_top(cpu_index));
     tss_load_for_cpu(cpu_index);
 
     /* IDT общая */
@@ -203,9 +220,32 @@ void ap_main(uint32_t cpu_index)
     /* Machine Check на этом ядре */
     mce_init_cpu();
 
+    /* PAT — MSR на каждое ядро */
+    mmio_init_pat();
+
     /* AP не используют PIC: LINT0 маскируется */
     lapic_init(g_lapic_base);
     g_cpu_local[cpu_index].apic_id = lapic_id();
+
+    /* проверка, что AP работает на адресах ядра */
+    {
+        struct __attribute__((packed))
+        {
+            uint16_t limit;
+            uint64_t base;
+        } cur_gdtr = {0, 0}, cur_idtr = {0, 0};
+        uint16_t cur_cs = 0, cur_tr = 0;
+
+        __asm__ volatile("sgdt %0" : "=m"(cur_gdtr));
+        __asm__ volatile("sidt %0" : "=m"(cur_idtr));
+        __asm__ volatile("mov %%cs, %0" : "=r"(cur_cs));
+        __asm__ volatile("str %0" : "=r"(cur_tr));
+
+        if (!is_kernel_addr(cur_gdtr.base) || !is_kernel_addr(cur_idtr.base) ||
+            !is_kernel_addr((uint64_t)(uintptr_t)&g_cpu_local[cpu_index]) ||
+            cur_cs != KERNEL_CODE_SEL || cur_tr != TSS_SEL(cpu_index))
+            panic("AP_LOW_ADDR", true, false);
+    }
 
     g_cpu_local[cpu_index].online = true;
     online_set(cpu_index);
@@ -222,8 +262,7 @@ void ap_main(uint32_t cpu_index)
             halt();
 
     sched_adopt_idle(cpu_index, idle);
-    tss_set_rsp0_for_cpu(cpu_index,
-                         (uint64_t)(uintptr_t)idle->kstack + idle->kstack_size);
+    tss_set_rsp0_for_cpu(cpu_index, (uint64_t)task_kstack_top(idle));
 
     /* Собственный таймер LAPIC этого ядра. Запускаем последним: прерывания ещё
      * запрещены, первый тик придёт после sti в smp_idle_enter() уже на стеке
@@ -232,16 +271,43 @@ void ap_main(uint32_t cpu_index)
 
     /* Смена стека, sti и hlt-цикл — в asm (idle.asm), функция не возвращается */
     extern void smp_idle_enter(void *stack_top) __attribute__((noreturn));
-    smp_idle_enter((void *)(uintptr_t)((char *)idle->kstack + idle->kstack_size));
+    smp_idle_enter((void *)(uintptr_t)task_kstack_top(idle));
 }
 
-static void trampoline_prepare(uint64_t kernel_pml4)
+/* таблица AP: низкая identity 0..1 ГиБ + верхняя половина ядра */
+static void ap_pml4_build(void)
+{
+    if (g_ap_pml4_pa)
+        return; /* уже собрана */
+
+    uint64_t pa = pmm_alloc_pages_zeroed(0, PMM_ZONE_MASK_DMA32);
+    if (!pa)
+        panic("SMP_NO_AP_PML4", true, false);
+
+    uint64_t *ap = (uint64_t *)phys_to_virt(pa);
+
+    /* низкая identity 0..1 ГиБ для трамплина */
+    ap[0] = virt_to_phys(ap_boot_pdpt_low) | 0x003;
+
+    const uint64_t *k = (const uint64_t *)phys_to_virt(paging_kernel_cr3());
+    for (uint32_t i = PML4_KERNEL_FIRST; i < 512; i++)
+        ap[i] = k[i];
+
+    g_ap_pml4_pa = pa;
+}
+
+static void trampoline_prepare(void)
 {
     size_t size = (size_t)(ap_trampoline_end - ap_trampoline_start);
-    memcpy((void *)(uintptr_t)TRAMP_BASE, ap_trampoline_start, size);
+    memcpy(phys_to_virt(TRAMP_BASE), ap_trampoline_start, size);
 
-    *(uint64_t *)(uintptr_t)slot_addr(TRAMP_BASE, &ap_pml4_slot) = kernel_pml4;
-    *(uint64_t *)(uintptr_t)slot_addr(TRAMP_BASE, &ap_entry_slot) = (uint64_t)(uintptr_t)ap_entry64;
+    ap_pml4_build();
+
+    /* CR3 для AP */
+    *(uint64_t *)phys_to_virt(slot_phys(TRAMP_BASE, &ap_pml4_slot)) = g_ap_pml4_pa;
+    *(uint64_t *)phys_to_virt(slot_phys(TRAMP_BASE, &ap_entry_slot)) =
+        (uint64_t)(uintptr_t)ap_entry64;
+
 }
 
 /* Значения ap_claim_slot (см. trampoline.asm) */
@@ -255,7 +321,7 @@ static void trampoline_prepare(uint64_t kernel_pml4)
 
 static volatile uint32_t *claim_slot(void)
 {
-    return (volatile uint32_t *)(uintptr_t)slot_addr(TRAMP_BASE, &ap_claim_slot);
+    return (volatile uint32_t *)phys_to_virt(slot_phys(TRAMP_BASE, &ap_claim_slot));
 }
 
 static bool ap_wait_online(uint32_t cpu_index, uint32_t ms)
@@ -282,9 +348,10 @@ static int start_ap(uint32_t cpu_index, uint32_t apic_id)
 {
     volatile uint32_t *claim = claim_slot();
 
-    *(uint64_t *)(uintptr_t)slot_addr(TRAMP_BASE, &ap_stack_slot) =
-        (uint64_t)(uintptr_t)(g_ap_stack[cpu_index] + AP_STACK_SIZE);
-    *(uint64_t *)(uintptr_t)slot_addr(TRAMP_BASE, &ap_index_slot) = (uint64_t)cpu_index;
+    *(uint64_t *)phys_to_virt(slot_phys(TRAMP_BASE, &ap_stack_slot)) =
+        (uint64_t)(uintptr_t)ap_stack_top(cpu_index);
+    *(uint64_t *)phys_to_virt(slot_phys(TRAMP_BASE, &ap_index_slot)) =
+        (uint64_t)cpu_index;
     __atomic_store_n(claim, apic_id, __ATOMIC_SEQ_CST);
 
     lapic_send_sipi(apic_id, (uint8_t)(TRAMP_BASE >> 12));
@@ -338,9 +405,6 @@ uint32_t smp_init(void)
                                    "cores with ID > 254 will be skipped\n");
     }
 
-    /* LAPIC MMIO лежит выше RAM: резервируем его в user-таблицах,
-     * иначе EOI из user-контекста даст #PF */
-    paging_reserve_kernel_mmio(g_lapic_base, 4096);
     /* LINT0 в ExtINT обязателен, иначе IRQ0/IRQ1 от 8259 не доставляются */
     lapic_init_extint(g_lapic_base, true);
 
@@ -355,11 +419,7 @@ uint32_t smp_init(void)
 
     smp_idle_task(0);
 
-    /* AP используют тот же CR3 */
-    uint64_t cr3;
-    __asm__ volatile("mov %%cr3, %0" : "=r"(cr3));
-
-    trampoline_prepare(cr3);
+    trampoline_prepare();
 
     if (!acpi->madt_found)
     {
@@ -410,7 +470,7 @@ uint32_t smp_init(void)
 
         /* стек и idle-контекст готовим заранее на BSP; стек отозванного запуска переиспользуется */
         if (!g_ap_stack[next_index])
-            g_ap_stack[next_index] = (uint8_t *)malloc(AP_STACK_SIZE);
+            g_ap_stack[next_index] = (uint8_t *)vmalloc_guarded(AP_STACK_SIZE);
         if (!g_ap_stack[next_index] || !tss_alloc_ist_stacks(next_index) ||
             !smp_idle_task(next_index))
         {
@@ -498,7 +558,8 @@ task_t *smp_idle_task(uint32_t cpu)
     if (!g_idle_tasks[cpu])
     {
         task_t *t = (task_t *)malloc(sizeof(task_t));
-        uint8_t *stk = (uint8_t *)malloc(IDLE_STACK_SIZE);
+        /* idle-стек с guard-страницей */
+        uint8_t *stk = (uint8_t *)vmalloc_guarded(IDLE_STACK_SIZE);
         if (!t || !stk)
         {
             if (t)
@@ -512,9 +573,10 @@ task_t *smp_idle_task(uint32_t cpu)
         t->state = TASK_RUNNING;
         t->name = "IDLE";
         t->cpu = (int)cpu;
-        t->page_table = NULL;
+        t->mm = NULL;   /* таблицы ядра */
         t->kstack = stk;
         t->kstack_size = IDLE_STACK_SIZE;
+        t->kstack_guarded = 1;
         t->in_ring = 0;
         fpu_state_reset(t->fpu_state);
         g_idle_tasks[cpu] = t;

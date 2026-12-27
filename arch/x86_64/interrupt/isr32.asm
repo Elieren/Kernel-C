@@ -10,6 +10,7 @@ extern schedule_from_isr
 
 isr32:
     SWAPGS_IF_USER 8
+    SANITIZE_FLAGS
     ; --- Сохраняем регистры в порядке: rax, rcx, rdx, rbx, rbp, rsi, rdi, r8..r15 ---
     push rax
     push rcx
@@ -63,6 +64,7 @@ isr32:
 
     ; Возврат в точку назначения (iretq): если CS/SS в стеке имеют DPL=3, произойдёт переход в user mode
     ; CS нового кадра: после переключения задач кольцо может быть другим
+    IRETQ_USER_RSP_CHECK
     SWAPGS_IF_USER 8
     iretq
 

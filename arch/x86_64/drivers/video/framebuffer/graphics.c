@@ -1,6 +1,8 @@
 #include "graphics.h"
 #include <stddef.h>
 #include <string.h>
+#include "mm/layout.h"
+#include "mm/mmio/mmio.h"
 #include "mm/malloc/malloc.h"
 #include "font.h"
 #include <boot/bootinfo.h>
@@ -14,6 +16,9 @@ const int GLYPH_H = 16;
 
 /* Внутренняя глобальная ссылка на информацию о framebuffer */
 static framebuffer_info_t *g_fb = NULL;
+
+/* framebuffer: окно MMIO, атрибут WC */
+static uint8_t *g_fb_va = NULL;
 
 static uint8_t *g_backbuffer = NULL; // виртуальный буфер для всего экрана
 
@@ -32,12 +37,6 @@ static uint32_t g_cy = 0;
 static void gfx_scroll_cells(void);
 
 /* --------------------------------------------------------------------------- */
-
-/* helper: при identity-map физический == виртуальный */
-static inline void *phys_to_virt(uint64_t phys)
-{
-    return (void *)(uintptr_t)phys;
-}
 
 static inline point_t glyph_pixel_pos(uint32_t gx, uint32_t gy,
                                       uint32_t Sw, uint32_t Sh,
@@ -159,7 +158,7 @@ static void gfx_create_backbuffer(void)
     if (!g_fb)
         return;
 
-    size_t size = g_fb->pitch * g_fb->height;
+    size_t size = (size_t)g_fb->pitch * (size_t)g_fb->height;
     g_backbuffer = (uint8_t *)malloc(size);
     if (!g_backbuffer)
         return;
@@ -177,6 +176,15 @@ static void gfx_init()
         return;
     }
     g_fb = &boot_info->fb;
+
+    /* фреймбуфер в окно MMIO (WC) */
+    if (g_fb->addr && g_fb->pitch && g_fb->height)
+    {
+        uint64_t fb_bytes = (uint64_t)g_fb->pitch * (uint64_t)g_fb->height;
+
+        if (fb_bytes && fb_bytes / g_fb->pitch == g_fb->height)
+            g_fb_va = (uint8_t *)mmio_map(g_fb->addr, (size_t)fb_bytes, MMIO_WC);
+    }
 
     g_grid = calc_grid(CELL_SW, CELL_SH, SCREEN_MARGIN);
 
@@ -579,7 +587,7 @@ static void gfx_backspace(uint32_t n)
 /* копирует на экран только изменённые строки */
 static void gfx_update_screen(void)
 {
-    if (!g_fb || !g_backbuffer)
+    if (!g_fb || !g_backbuffer || !g_fb_va)
         return;
 
     uint64_t d = __atomic_exchange_n(&g_dirty, 0, __ATOMIC_ACQUIRE);
@@ -587,11 +595,14 @@ static void gfx_update_screen(void)
     if (y0 >= y1)
         return;
 
-    uint8_t *fb_ptr = (uint8_t *)phys_to_virt(g_fb->addr);
+    uint8_t *fb_ptr = g_fb_va;
     size_t off = (size_t)y0 * g_fb->pitch;
     size_t size = (size_t)(y1 - y0) * g_fb->pitch;
 
     memcpy(fb_ptr + off, g_backbuffer + off, size);
+
+    /* барьер WC-записей */
+    mmio_barrier();
 }
 
 /* --------------------------------------------------------------------------- */

@@ -38,4 +38,7 @@ void bkl_unlock(void);
 unsigned long bkl_lock_irqsave(void);
 void bkl_unlock_irqrestore(unsigned long flags);
 
+/* Путь panic(can_continue): освободить BKL текущего CPU и сбросить preempt_count. */
+int bkl_release_if_held_current(void);
+
 #endif /* SPINLOCK_H */

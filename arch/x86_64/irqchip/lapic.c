@@ -4,6 +4,8 @@
 #include <asm/cpu.h>
 #include <asm/acpi.h>
 #include <asm/smp.h>
+#include "mm/mmio/mmio.h"
+#include "mm/layout.h"
 
 #define LAPIC_BASE_MSR 0x1B
 #define LAPIC_BASE_EN (1ULL << 11)   /* глобальное разрешение APIC   */
@@ -279,7 +281,8 @@ static bool lapic_init_impl(uint64_t base, bool keep_pic)
         wrmsr_apic_base(msr | LAPIC_BASE_EN | LAPIC_BASE_EXTD);
 
     g_lapic_phys = phys;
-    g_lapic = (volatile uint32_t *)(uintptr_t)phys; /* identity-mapped */
+    /* регистры LAPIC — MMIO, атрибут UC */
+    g_lapic = (volatile uint32_t *)mmio_map(phys, PAGE_SIZE, MMIO_UC);
 
     lapic_write(LAPIC_REG_SVR, LAPIC_SPURIOUS_VECTOR | LAPIC_SVR_ENABLE);
 

@@ -2,7 +2,9 @@
  * ring 3: задача завершается с -SIGxxx; ring 0: panic.
  * #DB/#BP/NMI в ядре — лог и продолжение, #MC — по mce_handle(), #DF — всегда panic. */
 #include <asm/exception.h>
+#include <asm/extable.h>
 #include "kernel/sched/multitask/multitask.h"
+#include "mm/fault.h"
 #include "kernel/panic/panic.h"
 #include "drivers/serial/serial.h"
 #include "lib/graphics/formatting/formatting.h"
@@ -269,6 +271,17 @@ static void exc_kill_user(const exception_frame_t *f, int exit_code, const char 
     exc_fatal(f, "user-mode fault without a user task");
 }
 
+/* Вызывается из asm (до финального swapgs) при неканоническом RSP кадра iretq. */
+void user_bad_frame_exit(void)
+{
+    task_exit(EXIT_SIGSEGV);
+    for (;;)
+    {
+        local_irq_disable();
+        halt();
+    }
+}
+
 static void exc_fault(const exception_frame_t *f, int user_exit_code, const char *detail)
 {
     if (exc_from_user(f))
@@ -389,18 +402,56 @@ static void handle_simd_error(const exception_frame_t *f)
     exc_fault(f, EXIT_SIGFPE, detail);
 }
 
-static void handle_page_fault(const exception_frame_t *f)
+static void handle_page_fault(exception_frame_t *f)
 {
     /* CR2 читаем сразу: следующий #PF его перезапишет */
     uint64_t cr2 = read_cr2();
     char detail[48];
 
     kformat(detail, sizeof(detail), "CR2=0x%llX", (unsigned long long)cr2);
-    exc_fault(f, EXIT_SIGSEGV, detail);
+
+    /* #PF в ядре: сначала fixup из __ex_table */
+    if (!exc_from_user(f))
+    {
+        /* &f->rip брать нельзя: кадр packed, адрес может быть невыровненным */
+        uint64_t rip = f->rip;
+        if (fixup_exception(&rip))
+        {
+            f->rip = rip;
+            return;
+        }
+        exc_fatal(f, detail);
+        return;
+    }
+
+    /* #PF из ring-3: demand paging, рост стека, CoW */
+    {
+        task_t *cur = get_current_task();
+        mm_t *mm = cur ? task_mm(cur) : NULL;
+
+        if (mm)
+        {
+            int rc = mm_handle_fault(mm, cr2, f->error_code);
+            if (rc == FAULT_RESOLVED)
+                return;               /* iretq повторит инструкцию */
+            exc_fault(f, rc, detail);  /* SEGV или BUS */
+            return;
+        }
+    }
+
+    exc_fatal(f, detail);
 }
 
 void exception_dispatch(exception_frame_t *f)
 {
+    /* Кадр возврата в ring 3 с неканоническим/ядерным RSP: iretq может дать
+       #GP уже в ring 0 и повесить ядро. Убиваем задачу здесь, пока GS ядра. */
+    if (f && (f->cs & 3) == 3 && !user_rsp_ok(f->rsp))
+    {
+        exc_kill_user(f, EXIT_SIGSEGV, "non-canonical/kernel user RSP");
+        return;
+    }
+
     switch (f->vector)
     {
     case EXC_DE:

@@ -1,4 +1,5 @@
 #include <boot/bootinfo.h>
+#include "mm/layout.h"
 #include <asm/io.h>
 #include "kernel/power/power.h"
 #include <string.h>
@@ -186,7 +187,7 @@ static void *find_table_rsdt(rsdt_t *rsdt, const char *sig)
         uint32_t addr = rsdt->entries[i];
         if (!addr)
             continue;
-        acpi_sdt_header_t *t = (acpi_sdt_header_t *)(uintptr_t)addr;
+        acpi_sdt_header_t *t = (acpi_sdt_header_t *)phys_to_virt(addr);
         if (memcmp(t->signature, sig, 4) == 0 &&
             t->length >= sizeof(acpi_sdt_header_t) &&
             acpi_checksum_valid(t, t->length))
@@ -205,7 +206,7 @@ static void *find_table_xsdt(xsdt_t *xsdt, const char *sig)
         uint64_t addr = xsdt->entries[i];
         if (!addr || addr > 0xFFFFFFFFULL)
             continue;
-        acpi_sdt_header_t *t = (acpi_sdt_header_t *)(uintptr_t)addr;
+        acpi_sdt_header_t *t = (acpi_sdt_header_t *)phys_to_virt(addr);
         if (memcmp(t->signature, sig, 4) == 0 &&
             t->length >= sizeof(acpi_sdt_header_t) &&
             acpi_checksum_valid(t, t->length))
@@ -438,7 +439,7 @@ static int try_acpi_shutdown(void)
     if (!boot_info || !boot_info->rsdp_addr)
         return 0;
 
-    rsdp_v1_t *rsdp = (rsdp_v1_t *)(uintptr_t)boot_info->rsdp_addr;
+    rsdp_v1_t *rsdp = (rsdp_v1_t *)phys_to_virt(boot_info->rsdp_addr);
 
     void *root_table = NULL;
     int use_xsdt = 0;
@@ -448,12 +449,12 @@ static int try_acpi_shutdown(void)
         rsdp_v2_t *rsdp2 = (rsdp_v2_t *)rsdp;
         if (rsdp2->xsdt_address && rsdp2->xsdt_address <= 0xFFFFFFFFULL)
         {
-            root_table = (void *)(uintptr_t)rsdp2->xsdt_address;
+            root_table = phys_to_virt(rsdp2->xsdt_address);
             use_xsdt = 1;
         }
     }
     if (!root_table && rsdp->rsdt_address)
-        root_table = (void *)(uintptr_t)rsdp->rsdt_address;
+        root_table = phys_to_virt((uint64_t)rsdp->rsdt_address);
     if (!root_table)
         return 0;
 
@@ -490,9 +491,9 @@ static int try_acpi_shutdown(void)
 
     if (fadt->header.length >= 148 && fadt->x_dsdt &&
         fadt->x_dsdt <= 0xFFFFFFFFULL)
-        dsdt = (acpi_sdt_header_t *)(uintptr_t)fadt->x_dsdt;
+        dsdt = (acpi_sdt_header_t *)phys_to_virt(fadt->x_dsdt);
     if (!dsdt && fadt->dsdt)
-        dsdt = (acpi_sdt_header_t *)(uintptr_t)fadt->dsdt;
+        dsdt = (acpi_sdt_header_t *)phys_to_virt((uint64_t)fadt->dsdt);
 
     uint8_t slp_typa = 5;
     uint8_t slp_typb = 5;
@@ -531,11 +532,11 @@ static int try_acpi_bruteforce(void)
     if (!boot_info || !boot_info->rsdp_addr)
         return 0;
 
-    rsdp_v1_t *rsdp = (rsdp_v1_t *)(uintptr_t)boot_info->rsdp_addr;
+    rsdp_v1_t *rsdp = (rsdp_v1_t *)phys_to_virt(boot_info->rsdp_addr);
     if (!rsdp->rsdt_address)
         return 0;
 
-    rsdt_t *rsdt = (rsdt_t *)(uintptr_t)rsdp->rsdt_address;
+    rsdt_t *rsdt = (rsdt_t *)phys_to_virt((uint64_t)rsdp->rsdt_address);
     fadt_t *fadt = (fadt_t *)find_table_rsdt(rsdt, "FACP");
     if (!fadt || !fadt->pm1a_control_block)
         return 0;

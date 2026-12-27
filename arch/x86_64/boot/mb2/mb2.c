@@ -1,4 +1,5 @@
 #include "mb2.h"
+#include "mm/layout.h"
 #include <string.h>
 #include <stdint.h>
 
@@ -7,10 +8,14 @@
 #define MB2_TAG_ALIGN 8    /* Каждый тег выровнен по 8 байт */
 
 #define MB2_TAG_TYPE_END 0           /* Тип тега "конец списка" */
+#define MB2_TAG_TYPE_CMDLINE 1       /* Командная строка загрузчика */
+#define MB2_TAG_TYPE_MODULE 3        /* Загруженный модуль */
 #define MB2_TAG_TYPE_BASIC_MEMINFO 4 /* Basic Memory Information */
+#define MB2_TAG_TYPE_MMAP 6          /* Карта памяти (Memory map) */
 #define MB2_TAG_TYPE_FRAMEBUFFER 8   /* Тип тега "framebuffer" */
 #define MB2_TAG_TYPE_ACPI_OLD 14     /* RSDP v1 (ACPI 1.0) */
 #define MB2_TAG_TYPE_ACPI_NEW 15     /* RSDP v2 (ACPI 2.0+) */
+#define MB2_TAG_TYPE_EFI_MMAP 17     /* EFI memory map */
 
 /* Возможные минимальные размеры полезной нагрузки тега framebuffer */
 #define MB2_FB_PAYLOAD_MINIMAL 8
@@ -30,6 +35,46 @@
 /* Значения по умолчанию */
 #define DEFAULT_FB_SIZE 0x200000 /* 2 MiB */
 
+#define MB2_CMDLINE_MAX 256
+
+/* предел числа записей mmap */
+#define MB2_MMAP_MAX_SANE 100000
+
+/* жёсткие границы MBI: структура должна быть в identity-окне 0..4 GiB,
+   не пересекать загруженный образ ядра и иметь разумный размер */
+#define MB2_MAX_TOTAL_SIZE (1u << 20)
+#define MB2_MIN_TOTAL_SIZE 16u
+#define MB2_IDENTITY_LIMIT (1ULL << 32)
+#define MB2_MIN_ADDR 0x1000ULL
+
+/* Символы образа ядра (link.ld/kernel.asm): нужны, чтобы отличить
+   загруженные сегменты от разрешённого gap между .boot.data и .text. */
+extern char _kernel_start[];
+extern char _kernel_end[];
+extern char _text_start[];
+extern char boot_image_end[];
+
+static bool ranges_overlap(uint64_t a, uint64_t alen, uint64_t b, uint64_t blen)
+{
+    if (alen == 0 || blen == 0 || a > UINT64_MAX - alen || b > UINT64_MAX - blen)
+        return true;
+    return a < b + blen && b < a + alen;
+}
+
+static bool mb2_overlaps_kernel(uint64_t addr, uint64_t size)
+{
+    uint64_t boot_start = virt_to_phys(_kernel_start);
+    uint64_t boot_end = virt_to_phys(boot_image_end);
+    uint64_t img_start = virt_to_phys(_text_start);
+    uint64_t img_end = virt_to_phys(_kernel_end);
+
+    if (boot_end > boot_start && ranges_overlap(addr, size, boot_start, boot_end - boot_start))
+        return true;
+    if (img_end > img_start && ranges_overlap(addr, size, img_start, img_end - img_start))
+        return true;
+    return false;
+}
+
 /* Глобальная структура с информацией о фреймбуфере */
 static framebuffer_info_t fb_info;
 
@@ -38,6 +83,24 @@ static uint64_t g_rsdp_phys_addr = 0;
 
 /* Глобальная переменная для хранения размера памяти */
 static uint64_t g_total_memory = 0;
+
+static uint32_t g_mem_lower_kib = 0;
+static uint32_t g_mem_upper_kib = 0;
+static bool g_meminfo_present = false;
+
+static mb2_mmap_t g_mmap;
+
+static mb2_module_t g_modules[MB2_MAX_MODULES];
+static uint32_t g_module_count = 0;
+
+/* Тег 1: командная строка (копия) */
+static char g_cmdline[MB2_CMDLINE_MAX];
+
+/* адрес и размер структуры MB2 */
+static uint64_t g_mb2_addr = 0;
+static uint32_t g_mb2_total_size = 0;
+
+static bool g_efi_mmap_present = false;
 
 /* Вспомогательная функция - выравнивает значение вверх до 8 байт */
 static inline size_t align_up8(size_t x)
@@ -86,21 +149,21 @@ static int validate_rsdp(const uint8_t *rsdp_data, size_t size)
     if (calc_checksum(rsdp_data, RSDP_V1_SIZE) != 0)
         return 0;
 
-    /* Если есть RSDP v2, проверяем расширенную контрольную сумму */
-    if (size >= RSDP_V2_SIZE)
+    /* RSDP v2: расширенная контрольная сумма обязательна и должна
+       помещаться в тег (иначе копирование выйдет за его границы). */
+    uint8_t revision = rsdp_data[RSDP_REVISION_OFFSET];
+    if (revision >= 2)
     {
-        uint8_t revision = rsdp_data[RSDP_REVISION_OFFSET];
-        if (revision >= 2)
-        {
-            /* Читаем длину из offset 20 (4 байта) */
-            uint32_t length = read_u32(rsdp_data + RSDP_LENGTH_OFFSET);
+        if (size < RSDP_V2_SIZE)
+            return 0;
 
-            if (length >= RSDP_V2_SIZE && length <= size && length <= 4096)
-            {
-                if (calc_checksum(rsdp_data, length) != 0)
-                    return 0;
-            }
-        }
+
+        uint32_t length = read_u32(rsdp_data + RSDP_LENGTH_OFFSET);
+
+        if (length < RSDP_V2_SIZE || length > size || length > 4096)
+            return 0;
+        if (calc_checksum(rsdp_data, length) != 0)
+            return 0;
     }
 
     return 1; /* RSDP валиден */
@@ -117,7 +180,7 @@ static void process_acpi_tag(uint8_t *payload, size_t payload_len,
     /* Валидируем RSDP */
     if (validate_rsdp(payload, payload_len))
     {
-        g_rsdp_phys_addr = (uint64_t)(uintptr_t)payload;
+        g_rsdp_phys_addr = virt_to_phys(payload);
     }
 }
 
@@ -206,64 +269,188 @@ static void process_meminfo_tag(uint8_t *payload, size_t payload_len)
     uint32_t mem_upper = read_u32(payload + 4); /* в KiB, остальная память */
 
     /* Общий размер в байтах: lower всегда малый, поэтому используем upper */
+    g_mem_lower_kib = mem_lower;
+    g_mem_upper_kib = mem_upper;
+    g_meminfo_present = true;
     g_total_memory = (uint64_t)mem_upper * 1024 + (uint64_t)mem_lower * 1024;
 }
 
-/* Основная функция разбора структуры Multiboot2 */
-void mb2_parse(uint64_t mb2_addr)
+
+static void process_cmdline_tag(const uint8_t *payload, size_t payload_len)
 {
-    if (mb2_addr == 0)
+    if (payload_len == 0)
         return;
 
-    /* Обнуляем структуру с информацией о фреймбуфере */
+    size_t n = payload_len;
+    size_t max_copy = sizeof(g_cmdline) - 1;
+    if (n > max_copy)
+        n = max_copy;
+
+    memcpy(g_cmdline, payload, n);
+    g_cmdline[n] = '\0';
+}
+
+static void process_module_tag(const uint8_t *payload, size_t payload_len)
+{
+    if (payload_len < 8)
+        return;
+
+    uint64_t start = (uint64_t)read_u32(payload + 0);
+    uint64_t end = (uint64_t)read_u32(payload + 4);
+
+    if (g_module_count < MB2_MAX_MODULES)
+    {
+        g_modules[g_module_count].start = start;
+        g_modules[g_module_count].end = end;
+        g_module_count++;
+    }
+}
+
+static void process_mmap_tag(const uint8_t *payload, size_t payload_len)
+{
+    if (payload_len < 8)
+        return;
+
+    uint32_t entry_size = read_u32(payload + 0);
+    if (entry_size < sizeof(mb2_mmap_entry_t)) /* 24 */
+        return;
+
+    uint64_t n = (uint64_t)(payload_len - 8) / (uint64_t)entry_size;
+    if (n > MB2_MMAP_MAX_SANE) /* мусорный тег */
+        return;
+
+    const uint8_t *p = payload + 8;
+    for (uint64_t i = 0; i < n; i++, p += entry_size)
+    {
+        uint64_t addr = read_u64(p + 0);
+        uint64_t len = read_u64(p + 8);
+        uint32_t type = read_u32(p + 16);
+
+        if (len == 0)
+            continue;
+
+        if (g_mmap.count < MB2_MAX_MMAP_ENTRIES)
+        {
+            g_mmap.e[g_mmap.count].addr = addr;
+            g_mmap.e[g_mmap.count].len = len;
+            g_mmap.e[g_mmap.count].type = type;
+            g_mmap.count++;
+        }
+    }
+
+    g_mmap.present = true;
+}
+
+static void mb2_reset_state(void)
+{
     memset(&fb_info, 0, sizeof(fb_info));
-
-    /* Сбрасываем адрес RSDP */
     g_rsdp_phys_addr = 0;
+    memset(&g_mmap, 0, sizeof(g_mmap));
+    memset(g_modules, 0, sizeof(g_modules));
+    g_module_count = 0;
+    memset(g_cmdline, 0, sizeof(g_cmdline));
+    g_mem_lower_kib = 0;
+    g_mem_upper_kib = 0;
+    g_meminfo_present = false;
+    g_total_memory = 0;
+    g_efi_mmap_present = false;
+    g_mb2_addr = 0;
+    g_mb2_total_size = 0;
+}
 
-    /* Указатель на начало Multiboot2-заголовка */
-    uint8_t *base = (uint8_t *)(uintptr_t)mb2_addr;
 
-    /* Первые 8 байт: общий размер и резерв */
+bool mb2_parse(uint64_t mb2_addr, uint32_t magic)
+{
+    mb2_reset_state();
+
+    if (magic != MULTIBOOT2_BOOTLOADER_MAGIC)
+    {
+        return false;
+    }
+    if (mb2_addr < MB2_MIN_ADDR || mb2_addr >= MB2_IDENTITY_LIMIT ||
+        (mb2_addr & (MB2_TAG_ALIGN - 1)) != 0 ||
+        mb2_addr > MB2_IDENTITY_LIMIT - MB2_TAG_HDR_SIZE)
+    {
+        return false;
+    }
+
+
+    uint8_t *base = phys_to_virt(mb2_addr);
     uint32_t total_size = read_u32(base + 0);
 
-    /* Проверяем корректность размера */
-    if (total_size < MB2_TAG_HDR_SIZE)
-        return;
-
-    uint8_t *end = base + total_size;       /* конец всей структуры */
-    uint8_t *ptr = base + MB2_TAG_HDR_SIZE; /* первый тег идёт сразу после заголовка */
-
-    /* Проходим по всем тегам */
-    while (ptr + MB2_TAG_HDR_SIZE <= end)
+    if (total_size < MB2_MIN_TOTAL_SIZE ||
+        total_size > MB2_MAX_TOTAL_SIZE ||
+        (total_size & (MB2_TAG_ALIGN - 1)) != 0 ||
+        (uint64_t)total_size > MB2_IDENTITY_LIMIT - mb2_addr)
     {
-        /* Читаем заголовок тега */
+        return false;
+    }
+
+    if (mb2_overlaps_kernel(mb2_addr, total_size))
+    {
+        return false;
+    }
+
+    g_mb2_addr = mb2_addr;
+    g_mb2_total_size = total_size;
+
+    const uint64_t end_off = total_size;
+    uint64_t off = MB2_TAG_HDR_SIZE;
+    bool saw_end = false;
+    bool malformed = false;
+
+    while (off < end_off)
+    {
+        if (end_off - off < MB2_TAG_HDR_SIZE)
+        {
+            malformed = true;
+            break;
+        }
+
+        uint8_t *ptr = base + off;
         uint32_t tag_type = read_u32(ptr);
         uint32_t tag_size = read_u32(ptr + 4);
 
-        /* Проверяем корректность размера тега */
-        if (tag_size < MB2_TAG_HDR_SIZE)
+
+        if (tag_size < MB2_TAG_HDR_SIZE || tag_size > end_off - off)
+        {
+            malformed = true;
             break;
+        }
 
-        /* Вычисляем смещение к следующему тегу, с выравниванием */
-        size_t aligned_size = align_up8((size_t)tag_size);
-        uint8_t *next = ptr + aligned_size;
+        uint64_t aligned_size = align_up8((uint64_t)tag_size);
+        if (aligned_size < (uint64_t)tag_size || aligned_size > end_off - off)
+        {
+            malformed = true;
+            break;
+        }
 
-        if (next > end || next <= ptr)
-            break; /* повреждённая структура или переполнение - выходим */
-
-        /* Полезная нагрузка идёт сразу после 8-байтного заголовка */
         uint8_t *payload = ptr + MB2_TAG_HDR_SIZE;
         size_t payload_len = (size_t)tag_size - MB2_TAG_HDR_SIZE;
 
-        /* Обрабатываем тег по типу */
+        if (tag_type == MB2_TAG_TYPE_END)
+        {
+            if (tag_size != MB2_TAG_HDR_SIZE)
+                malformed = true;
+            else
+                saw_end = true;
+            break;
+        }
+
         switch (tag_type)
         {
-        /* Тег конца списка - выходим */
-        case MB2_TAG_TYPE_END:
-            return;
+        case MB2_TAG_TYPE_CMDLINE:
+            process_cmdline_tag(payload, payload_len);
+            break;
 
-        /* Тег с информацией о framebuffer */
+        case MB2_TAG_TYPE_MODULE:
+            process_module_tag(payload, payload_len);
+            break;
+
+        case MB2_TAG_TYPE_MMAP:
+            process_mmap_tag(payload, payload_len);
+            break;
+
         case MB2_TAG_TYPE_FRAMEBUFFER:
             process_framebuffer_tag(payload, payload_len);
             break;
@@ -282,14 +469,25 @@ void mb2_parse(uint64_t mb2_addr)
             process_acpi_tag(payload, payload_len, RSDP_V1_SIZE, 0);
             break;
 
+        case MB2_TAG_TYPE_EFI_MMAP:
+            g_efi_mmap_present = true;
+            break;
+
         /* Все прочие теги игнорируем */
         default:
             break;
         }
 
-        /* Переходим к следующему тегу */
-        ptr = next;
+        off += aligned_size;
     }
+
+    if (malformed || !saw_end)
+    {
+        mb2_reset_state();
+        return false;
+    }
+
+    return true;
 }
 
 /* Возвращает указатель на заполненную структуру framebuffer_info */
@@ -308,4 +506,48 @@ uint64_t get_rsdp_address(void)
 uint64_t get_total_memory(void)
 {
     return g_total_memory;
+}
+
+const mb2_mmap_t *get_mmap(void)
+{
+    return &g_mmap;
+}
+
+uint32_t get_module_count(void)
+{
+    return g_module_count;
+}
+
+const mb2_module_t *get_modules(void)
+{
+    return g_modules;
+}
+
+const char *get_cmdline_tag(void)
+{
+    return g_cmdline;
+}
+
+uint32_t get_mb2_total_size(void)
+{
+    return g_mb2_total_size;
+}
+
+uint64_t get_mb2_struct_addr(void)
+{
+    return g_mb2_addr;
+}
+
+bool get_efi_mmap_present(void)
+{
+    return g_efi_mmap_present;
+}
+
+bool get_meminfo(uint32_t *lower_kib, uint32_t *upper_kib)
+{
+    if (lower_kib)
+        *lower_kib = g_mem_lower_kib;
+    if (upper_kib)
+        *upper_kib = g_mem_upper_kib;
+    return g_meminfo_present;
 }

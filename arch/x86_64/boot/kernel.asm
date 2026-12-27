@@ -1,4 +1,4 @@
-; kernel.asm - 32-bit start -> switch to long mode -> call kmain (64-bit)
+; kernel.asm - 32-bit start -> long mode -> higher-half -> kmain (64-bit)
 ; Assemble with: nasm -f elf64 kernel.asm -o build/kernel.asm.o
 
 %define MAX_CPUS 1024   ; = SMP_MAX_CPUS / MAX_TSS
@@ -53,29 +53,121 @@ mb2_start:
 
 mb2_end:
 
-section .text
+; Загрузочные таблицы страниц (VMA == LMA): PML4[0] -> identity 0..4 ГиБ, PML4[511] -> окно ядра.
+section .boot.data
+
+align 4096
+boot_pml4:
+    dq boot_pdpt_ident + 0x003      ; PML4[0]   -> identity PDPT
+    times 510 dq 0
+    dq boot_pdpt_high + 0x003       ; PML4[511] -> высокий alias ядра
+
+align 4096
+boot_pdpt_ident:                    ; identity 0..4 ГиБ: PDPT[0..3] -> PD0..3
+    dq boot_pd0 + 0x003
+    dq boot_pd1 + 0x003
+    dq boot_pd2 + 0x003
+    dq boot_pd3 + 0x003
+    times 508 dq 0
+
+align 4096
+boot_pdpt_high:                     ; высокий alias: только PDPT[510]
+    times 510 dq 0
+    dq boot_pd0 + 0x003             ; тот же PD, что и identity 0..1 ГиБ
+    dq 0                            ; PDPT[511]
+
+; PD0: 0x0000_0000 .. 0x3FF_FFFF (1 GiB)
+align 4096
+boot_pd0:
+%assign j 0
+%rep 512
+    dq j * 0x200000 + 0x083
+%assign j j + 1
+%endrep
+
+align 4096
+boot_pd1:
+%assign j 512
+%rep 512
+    dq j * 0x200000 + 0x083
+%assign j j + 1
+%endrep
+
+align 4096
+boot_pd2:
+%assign j 1024
+%rep 512
+    dq j * 0x200000 + 0x083
+%assign j j + 1
+%endrep
+
+align 4096
+boot_pd3:
+%assign j 1536
+%rep 512
+    dq j * 0x200000 + 0x083
+%assign j j + 1
+%endrep
+
+; PDPT низкой identity для ap_boot_pml4: PDPT[0] -> boot_pd0 (0..1 ГиБ)
+align 4096
+global ap_boot_pdpt_low
+ap_boot_pdpt_low:
+    dq boot_pd0 + 0x003             ; PDPT[0] -> PD (identity 0..1 ГиБ)
+    times 511 dq 0
+
+; 1, если CPU поддерживает NX (читает kmain); .boot.data — пишется 32-битным кодом
+align 4
+global boot_nx_support
+boot_nx_support:
+    dd 0
+
+; Конец загруженных данных .boot.* (нужен mb2_parse()).
+align 8
+global boot_image_end
+boot_image_end:
+
+; Загрузочная GDT: 0x08 — 64-битный код, 0x10 — данные (полная — gdt в .data)
+section .boot.rodata
+
+align 8
+boot_gdt:
+    dq 0x0000000000000000       ; 0x00: Null
+    dq 0x00AF9A000000FFFF       ; 0x08: Kernel Code (L=1, DPL=0)
+    dq 0x00AF92000000FFFF       ; 0x10: Kernel Data (L=1, DPL=0)
+boot_gdt_end:
+
+; 6-байтный дескриптор: в 32-битном режиме lgdt читает только 32 бита base
+boot_gdt_desc:
+    dw boot_gdt_end - boot_gdt - 1
+    dd boot_gdt
+
+; 32-битный старт: код исполняется по identity-адресам, только .boot.*
+section .boot.text
+[BITS 32]
+
 global start
-global gdt
-global gdt_desc
-global ap_entry64
-global stack64_top
-global reload_cs_kernel
 extern kmain
 extern ap_main
+extern g_kernel_cr3
 
 start:
     cli
+    cld
 
-    ; --- Загружаем GDT (содержит 64-bit code selector в 0x08) ---
-    lgdt [gdt_desc]
+    ; --- Multiboot magic (EAX) сохраняем в callee-saved EBP до CPUID/CR3 ---
+    mov ebp, eax
+
+    ; --- Загружаем низкую GDT (base — 32-битный физический адрес) ---
+    lgdt [boot_gdt_desc]
 
     ; --- Включаем PAE (CR4.PAE = 1) ---
     mov eax, cr4
     bts eax, 5
     mov cr4, eax
 
-    ; --- Устанавливаем CR3 = адрес pml4_table ---
-    mov eax, pml4_table
+    ; --- CR3 = физический адрес boot_pml4 ---
+    mov eax, boot_pml4
     mov cr3, eax
 
     ; --- NX: проверка CPUID (стек не используется, ebx -> edi) ---
@@ -113,24 +205,36 @@ start:
     bts eax, 31
     mov cr0, eax
 
-    ; --- Far jump в 64-bit код ---
-    jmp 0x08:long_mode_entry
+    ; --- Far jump в 64-битный код: цель ниже 4 ГиБ (32-битный EIP) ---
+    jmp 0x08:long_mode_entry32
 
-; -----------------------------------------------------------------------
-; 64-bit entry (BSP)
-; -----------------------------------------------------------------------
+; Первые инструкции 64-битного режима (ещё identity) -> переход на high-half
 [BITS 64]
-long_mode_entry:
+long_mode_entry32:
+    mov rax, long_mode_entry_high
+    jmp rax
+
+; 64-bit entry (BSP), high-half; default rel — иначе NASM обрежет высокие адреса
+section .text
+[BITS 64]
+default rel
+
+long_mode_entry_high:
     mov ax, 0x10
     mov ds, ax
     mov es, ax
     mov ss, ax
 
-    ; --- FPU/SSE: CR0.EM=0, CR0.TS=0, CR0.MP=1; CR4.OSFXSR=1, CR4.OSXMMEXCPT=1 ---
-    ; --- CR0.NE=1: ошибки x87 как #MF, а не через IRQ13 ---
-    ; --- CR0.WP=1: ring-0 тоже подчиняется запрету записи в страницы (W^X) ---
-    ; --- CR0.AM=1: #AC в ring 3 при RFLAGS.AC ---
-    ; --- CR0.CD=0, CR0.NW=0: кэш включён ---
+    cld
+
+    ; --- Стек: высокий (stack64_* в .bss) ---
+    lea rsp, [rel stack64_top]
+    and rsp, -16
+
+    ; --- полная GDT ядра (иначе ltr не найдёт TSS) ---
+    lgdt [rel gdt_desc]
+
+    ; --- FPU/SSE, CR0.NE/WP/AM, кэш включён ---
     mov rax, cr0
     and rax, ~((1 << 2) | (1 << 3) | (1 << 29) | (1 << 30))
     or  rax, (1 << 1) | (1 << 5) | (1 << 16) | (1 << 18)
@@ -139,26 +243,35 @@ long_mode_entry:
     or  rax, (1 << 9) | (1 << 10)
     mov cr4, rax
 
-    ; настроим стек
-    lea rsp, [rel stack64_top]
-    and rsp, -16
+    ; --- SMEP/SMAP на BSP (CPUID портит ebx; сохраняем MBI и magic) ---
+    mov r12d, ebx
+    mov r13d, ebp
+    call cpu_enable_smep_smap
 
-    ; вызов 64-битного kmain (собранного с -m64)
-    mov rdi, rbx
+    ; --- kmain(MBI phys, Multiboot magic); MBI ещё виден по identity ---
+    mov edi, r12d
+    mov esi, r13d
     call kmain
 
 .hang64:
+    cli
     hlt
     jmp .hang64
 
-; -----------------------------------------------------------------------
-; 64-bit entry (AP): сюда прыгает трамплин, rsp и rdi уже выставлены им.
-; -----------------------------------------------------------------------
+; 64-bit entry (AP): трамплин передаёт rsp/rdi, CR3 — ap_boot_pml4; затем kernel PML4.
+global ap_entry64
 ap_entry64:
     mov ax, 0x10
     mov ds, ax
     mov es, ax
     mov ss, ax
+
+    ; --- SMEP/SMAP на AP ---
+    call cpu_enable_smep_smap
+
+    mov rax, [rel g_kernel_cr3]   ; физ. адрес корня kernel PML4
+    mov cr3, rax                  ; заодно сбрасывает TLB этого ядра
+
     xor ebp, ebp
 
     call ap_main
@@ -168,11 +281,33 @@ ap_entry64:
     hlt
     jmp .ap_hang
 
-; -----------------------------------------------------------------------
-; reload_cs_kernel — перезагрузить CS на 0x08 из GDT ядра.
-; AP стартует с GDT трамплина, где 0x18 — 64-битный код, а в GDT ядра это
-; user code, поэтому CS нужно перезагрузить через far return.
-; -----------------------------------------------------------------------
+; cpu_enable_smep_smap — включить CR4.SMEP/SMAP, если CPU умеет; портит rax/rbx/rcx/rdx/r8.
+global cpu_enable_smep_smap
+cpu_enable_smep_smap:
+    xor eax, eax
+    cpuid                       ; eax = max basic leaf
+    cmp eax, 7
+    jb .done                    ; листа 07H нет - SMEP/SMAP нет
+    mov eax, 7
+    xor ecx, ecx                ; subleaf 0 (SMEP/SMAP именно в 07H:0)
+    cpuid
+    mov ecx, eax
+    mov r8d, ebx                ; ebx = structural features
+    mov rax, cr4
+    test r8d, (1 << 7)          ; SMEP
+    jz .no_smep
+    bts rax, 20
+.no_smep:
+    test r8d, (1 << 20)         ; SMAP
+    jz .no_smap
+    bts rax, 21
+.no_smap:
+    mov cr4, rax
+.done:
+    ret
+
+; reload_cs_kernel — загрузить CS ядра (0x08) через far return
+global reload_cs_kernel
 reload_cs_kernel:
     lea rax, [rel .after]
     push qword 0x08          ; kernel code selector
@@ -188,11 +323,11 @@ reload_cs_kernel:
     mov gs, ax
     ret
 
-; -----------------------------------------------------------------------
-; GDT: 0x00 null, 0x08 kernel code, 0x10 kernel data, 0x18 user code,
-; 0x20 user data, далее по 16 байт на TSS каждого ядра (0x28 + i*16).
-; -----------------------------------------------------------------------
+; GDT ядра: 0x08/0x10 kernel, 0x18/0x20 user; далее TSS-дескрипторы (tss.c)
+section .data
+
 align 8
+global gdt
 gdt:
     dq 0x0000000000000000     ; 0x00: Null descriptor
     dq 0x00AF9A000000FFFF     ; 0x08: Kernel Code (L=1, DPL=0)
@@ -206,82 +341,20 @@ gdt:
 %endrep
 gdt_end:
 
+
+global gdt_desc
 gdt_desc:
     dw gdt_end - gdt - 1
     dq gdt
 
-; -----------------------------------------------------------------------
-; 1, если CPU поддерживает NX (читает kmain)
-; -----------------------------------------------------------------------
-section .data
-align 4
-global boot_nx_support
-boot_nx_support:
-    dd 0
 
-; -----------------------------------------------------------------------
-; место под стек 64-bit (BSP)
-; -----------------------------------------------------------------------
 section .bss
+
 align 16
 stack64_bottom:
     resb 65536           ; резервируем 64 KiB под стек
+global stack64_top
 stack64_top:
 
-; -----------------------------------------------------------------------
-; Identity-map 0..4GiB (2MiB pages)
-; -----------------------------------------------------------------------
-section .data
-align 4096
-pml4_table:
-    dq pdpt_table + 0x007    ; PML4[0] -> PDPT (flags in low bits)
-
-align 4096
-pdpt_table:
-    dq pd_table0 + 0x007     ; PDPT[0] -> PD0 (0..1GiB)
-    dq pd_table1 + 0x007     ; PDPT[1] -> PD1 (1..2GiB)
-    dq pd_table2 + 0x007     ; PDPT[2] -> PD2 (2..3GiB)
-    dq pd_table3 + 0x007     ; PDPT[3] -> PD3 (3..4GiB)
-    ; остальные записи нулевые (по умолчанию)
-
-; PD0: maps 0x0000_0000 .. 0x3FF_FFFF (1 GiB)
-align 4096
-pd_table0:
-%assign j 0
-%rep 512
-    dq j * 0x200000 + 0x083
-%assign j j + 1
-%endrep
-
-; PD1: maps 0x4000_0000 .. 0x7FF_FFFF
-align 4096
-pd_table1:
-%assign j 512
-%rep 512
-    dq j * 0x200000 + 0x083
-%assign j j + 1
-%endrep
-
-; PD2: maps 0x8000_0000 .. 0xBFF_FFFF
-align 4096
-pd_table2:
-%assign j 1024
-%rep 512
-    dq j * 0x200000 + 0x083
-%assign j j + 1
-%endrep
-
-; PD3: maps 0xC000_0000 .. 0xFFF_FFFF  (сюда попадает 0xFD000000)
-align 4096
-pd_table3:
-%assign j 1536
-%rep 512
-    dq j * 0x200000 + 0x083
-%assign j j + 1
-%endrep
-
-; -----------------------------------------------------------------------
-; Конец
-; -----------------------------------------------------------------------
 section .note.GNU-stack
 ; empty

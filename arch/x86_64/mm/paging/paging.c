@@ -1,4 +1,6 @@
 #include "mm/paging/paging.h"
+#include "mm/layout.h"
+#include "mm/pmm/pmm.h"
 #include <stdint.h>
 #include <stddef.h>
 #include <stdbool.h>
@@ -6,27 +8,7 @@
 #include <asm/cpu.h>
 #include <asm/tlb.h>
 
-/* ─── Размерные константы ───────────────────────────────────────── */
-#define PAGE_SIZE 4096ULL
-#define TWO_MB (2ULL << 20)
-#define PTE_ADDR 0x000FFFFFFFFFF000ULL
-
-/* ─── Флаги PTE ─────────────────────────────────────────────────── */
-#define PTE_P (1ULL << 0)   /* Present                         */
-#define PTE_W (1ULL << 1)   /* Writable                        */
-#define PTE_U (1ULL << 2)   /* User-accessible (ring-3 может)  */
-#define PTE_PS (1ULL << 7)  /* Page Size: 2MB large page       */
-#define PTE_NX (1ULL << 63) /* No-Execute (требует EFER.NXE)   */
-
-/* ─── Индексы уровней ───────────────────────────────────────────── */
-#define PML4_IDX(va) (((uint64_t)(va) >> 39) & 0x1FF)
-#define PDPT_IDX(va) (((uint64_t)(va) >> 30) & 0x1FF)
-#define PD_IDX(va) (((uint64_t)(va) >> 21) & 0x1FF)
-#define PT_IDX(va) (((uint64_t)(va) >> 12) & 0x1FF)
-
 /* Выравнивания */
-#define ALIGN_DOWN_2MB(x) ((uint64_t)(x) & ~(TWO_MB - 1))
-#define ALIGN_UP_2MB(x) (((uint64_t)(x) + TWO_MB - 1) & ~(TWO_MB - 1))
 #define ALIGN_DOWN_4KB(x) ((uint64_t)(x) & ~(PAGE_SIZE - 1))
 #define ALIGN_UP_4KB(x) (((uint64_t)(x) + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1))
 
@@ -45,7 +27,14 @@ static inline void write_cr3(uint64_t v)
 
 /* ─── Глобальное состояние ──────────────────────────────────────── */
 static uint64_t kernel_cr3 = 0;
+
+/* CR3 ядра для ассемблерного ap_entry64; 0 — до paging_init(). */
+uint64_t g_kernel_cr3 = 0;
+
 static uint64_t phys_mem_total = 0;
+
+/* PML4 ядра; верхняя половина копируется задачам. */
+static uint64_t *g_kernel_pml4 = NULL;
 
 /* NX: бит 63 в PTE ставится только при EFER.NXE = 1 (иначе он зарезервирован) */
 static bool g_nx_supported = false;
@@ -57,52 +46,7 @@ static inline uint64_t nx_mask(void)
     return g_nx_usable ? PTE_NX : 0ULL;
 }
 
-/* MMIO-диапазоны ядра (LAPIC, framebuffer). User-таблицы строятся только по RAM,
- * без явного маппинга обращение к MMIO из user-контекста даст #PF. */
-#define MAX_MMIO_RANGES 8
-typedef struct
-{
-    uint64_t start;
-    uint64_t end;
-} mmio_range_t;
-
-static mmio_range_t g_mmio[MAX_MMIO_RANGES];
-static int g_mmio_count = 0;
-
-void paging_reserve_kernel_mmio(uint64_t phys, size_t size)
-{
-    if (size == 0 || g_mmio_count >= MAX_MMIO_RANGES)
-        return;
-    uint64_t start = ALIGN_DOWN_4KB(phys);
-    uint64_t end = ALIGN_UP_4KB(phys + size);
-    g_mmio[g_mmio_count].start = start;
-    g_mmio[g_mmio_count].end = end;
-    g_mmio_count++;
-}
-
-static int overlaps_mmio(uint64_t start, uint64_t end)
-{
-    for (int i = 0; i < g_mmio_count; i++)
-        if (start < g_mmio[i].end && end > g_mmio[i].start)
-            return 1;
-    return 0;
-}
-
 /* ─── Внутренние утилиты ────────────────────────────────────────── */
-static uint64_t *get_or_create_supervisor(uint64_t *entry)
-{
-    if (!(*entry & PTE_P))
-    {
-        uint64_t *tbl = pool_alloc();
-        if (!tbl)
-            return NULL;
-        *entry = (uint64_t)(uintptr_t)tbl | PTE_P | PTE_W;
-        return tbl;
-    }
-    if (*entry & PTE_PS)
-        return NULL;
-    return (uint64_t *)(*entry & PTE_ADDR);
-}
 
 static uint64_t *ensure_user_parent(uint64_t *entry)
 {
@@ -111,35 +55,20 @@ static uint64_t *ensure_user_parent(uint64_t *entry)
         uint64_t *tbl = pool_alloc();
         if (!tbl)
             return NULL;
-        *entry = (uint64_t)(uintptr_t)tbl | PTE_P | PTE_W | PTE_U;
+        *entry = virt_to_phys(tbl) | PTE_P | PTE_W | PTE_U;
         return tbl;
     }
     *entry |= PTE_U;
     if (*entry & PTE_PS)
         return NULL;
-    return (uint64_t *)(*entry & PTE_ADDR);
-}
-
-static uint64_t *split_large_2mb(uint64_t *pd, int pd_i)
-{
-    uint64_t large = pd[pd_i];
-    if (!(large & PTE_P) || !(large & PTE_PS))
-        return NULL;
-
-    uint64_t base_pa = large & ~(TWO_MB - 1);
-    uint64_t *pt = pool_alloc();
-    if (!pt)
-        return NULL;
-
-    for (int i = 0; i < 512; i++)
-        pt[i] = (base_pa + (uint64_t)i * PAGE_SIZE) | PTE_P | PTE_W; /* U=0 */
-
-    pd[pd_i] = (uint64_t)(uintptr_t)pt | PTE_P | PTE_W | PTE_U;
-    return pt;
+    return phys_to_virt(*entry & PTE_ADDR);
 }
 
 static uint64_t *get_or_create_pt_for_user(uint64_t *pml4, uint64_t va)
 {
+    if (!pml4 || !is_user_addr(va))
+        return NULL;
+
     uint64_t *pdpt = ensure_user_parent(&pml4[PML4_IDX(va)]);
     if (!pdpt)
         return NULL;
@@ -152,28 +81,21 @@ static uint64_t *get_or_create_pt_for_user(uint64_t *pml4, uint64_t va)
         return NULL;
 
     uint64_t *pde = &pd[PD_IDX(va)];
-
     if (!(*pde & PTE_P))
     {
         uint64_t *pt = pool_alloc();
         if (!pt)
             return NULL;
-        uint64_t base = ALIGN_DOWN_2MB(va);
-        for (int i = 0; i < 512; i++)
-            pt[i] = (base + (uint64_t)i * PAGE_SIZE) | PTE_P | PTE_W; /* U=0 */
-        *pde = (uint64_t)(uintptr_t)pt | PTE_P | PTE_W | PTE_U;
+        *pde = virt_to_phys(pt) | PTE_P | PTE_W | PTE_U;
         return pt;
     }
 
     if (*pde & PTE_PS)
-        return split_large_2mb(pd, (int)PD_IDX(va));
+        return NULL;
 
-    return (uint64_t *)(*pde & PTE_ADDR);
+    return phys_to_virt(*pde & PTE_ADDR);
 }
 
-/* ═══════════════════════════════════════════════════════════════════
- *  PUBLIC API
- * ═══════════════════════════════════════════════════════════════════ */
 
 bool paging_nx_supported(void)
 {
@@ -193,264 +115,362 @@ bool paging_nx_usable(void)
 void paging_init(uint64_t total_phys_mem)
 {
     kernel_cr3 = read_cr3();
+    g_kernel_cr3 = kernel_cr3;
+
+    g_kernel_pml4 = (uint64_t *)phys_to_virt(kernel_cr3 & PTE_ADDR);
     phys_mem_total = total_phys_mem;
 
     g_nx_supported = cpu_has_nx();
     g_nx_enabled = cpu_efer_nxe_enabled();
     g_nx_usable = g_nx_supported && g_nx_enabled;
 
-    pool_reset();
+}
+
+
+uint64_t paging_kernel_cr3(void)
+{
+    return kernel_cr3 & PTE_ADDR;
 }
 
 void paging_switch(uint64_t *pml4)
 {
-    /* запись CR3 сбрасывает TLB: ядрам без этих таблиц shootdown не нужен */
-    uint64_t target = pml4 ? (uint64_t)(uintptr_t)pml4 : kernel_cr3;
+
+    uint64_t target = pml4 ? virt_to_phys(pml4) : kernel_cr3;
     tlb_set_active_root(target);
     write_cr3(target);
 }
 
-uint64_t *paging_create_user_task(void *user_mem, size_t user_size)
-{
-    if (!user_mem || user_size == 0 || phys_mem_total == 0)
-        return NULL;
 
-    uint64_t user_start = ALIGN_DOWN_4KB((uint64_t)(uintptr_t)user_mem);
-    uint64_t user_end = ALIGN_UP_4KB((uint64_t)(uintptr_t)user_mem + user_size);
+uint64_t paging_kernel_entry(uint32_t i4)
+{
+    if (!g_kernel_pml4 || i4 >= 512)
+        return 0;
+    return g_kernel_pml4[i4];
+}
+
+
+uint64_t *paging_new_root(void)
+{
+    if (!g_kernel_pml4)
+        return NULL;
 
     uint64_t *pml4 = pool_alloc();
     if (!pml4)
         return NULL;
 
-    /* MMIO ядра: 2MB supervisor-страницы */
-    for (int m = 0; m < g_mmio_count; m++)
-    {
-        uint64_t s = ALIGN_DOWN_2MB(g_mmio[m].start);
-        uint64_t e = ALIGN_UP_2MB(g_mmio[m].end);
-        for (uint64_t addr = s; addr < e; addr += TWO_MB)
-        {
-            uint64_t *pdpt = get_or_create_supervisor(&pml4[PML4_IDX(addr)]);
-            if (!pdpt)
-                goto fail;
-            uint64_t *pd = get_or_create_supervisor(&pdpt[PDPT_IDX(addr)]);
-            if (!pd)
-                goto fail;
-            uint64_t *pde = &pd[PD_IDX(addr)];
-            if (!(*pde & PTE_P))
-                *pde = addr | PTE_P | PTE_W | PTE_PS | nx_mask();
-        }
-    }
-
-    uint64_t map_end = ALIGN_UP_2MB(phys_mem_total);
-
-    for (uint64_t addr = 0; addr < map_end; addr += TWO_MB)
-    {
-        uint64_t range_end = addr + TWO_MB;
-        /* MMIO уже замаплен отдельно */
-        if (overlaps_mmio(addr, range_end))
-            continue;
-
-        int overlaps = (addr < user_end && range_end > user_start);
-
-        if (!overlaps)
-        {
-            /* ── Чистый ядровой блок: 2MB large page, U/S=0 ── */
-            uint64_t *pdpt = get_or_create_supervisor(&pml4[PML4_IDX(addr)]);
-            if (!pdpt)
-                goto fail;
-            uint64_t *pd = get_or_create_supervisor(&pdpt[PDPT_IDX(addr)]);
-            if (!pd)
-                goto fail;
-
-            uint64_t *pde = &pd[PD_IDX(addr)];
-            if (!(*pde & PTE_P))
-                *pde = addr | PTE_P | PTE_W | PTE_PS;
-        }
-        else
-        {
-            /* ── Смешанный блок: PT 4KB, user-страницы U/S=1 ── */
-            uint64_t *pdpt = ensure_user_parent(&pml4[PML4_IDX(addr)]);
-            if (!pdpt)
-                goto fail;
-
-            uint64_t *pdpte = &pdpt[PDPT_IDX(addr)];
-            if (*pdpte & PTE_PS)
-                goto fail;
-            uint64_t *pd = ensure_user_parent(pdpte);
-            if (!pd)
-                goto fail;
-
-            uint64_t *pt = pool_alloc();
-            if (!pt)
-                goto fail;
-
-            for (int pt_i = 0; pt_i < 512; pt_i++)
-            {
-                uint64_t page_pa = addr + (uint64_t)pt_i * PAGE_SIZE;
-                int is_user = (page_pa >= user_start && page_pa < user_end);
-                pt[pt_i] = page_pa | PTE_P | PTE_W | (is_user ? PTE_U : 0);
-            }
-
-            pd[PD_IDX(addr)] = (uint64_t)(uintptr_t)pt | PTE_P | PTE_W | PTE_U;
-        }
-    }
+    for (uint32_t i4 = PML4_KERNEL_FIRST; i4 < 512; i4++)
+        pml4[i4] = g_kernel_pml4[i4];
 
     return pml4;
-
-fail:
-    paging_destroy_user_task(pml4);
-    return NULL;
 }
 
-static int map_user_region(uint64_t *pml4, void *addr, size_t size, int nx)
+
+int paging_set_user_page(uint64_t *pml4, uint64_t va, uint64_t pa, uint32_t perm)
 {
-    if (!pml4 || !addr || size == 0)
+    if (!pml4 || !is_user_addr(va) || (va & (PAGE_SIZE - 1)) != 0 ||
+        (pa & (PAGE_SIZE - 1)) != 0 || pa == 0)
         return 0;
 
-    uint64_t start = ALIGN_DOWN_4KB((uint64_t)(uintptr_t)addr);
-    uint64_t end = ALIGN_UP_4KB((uint64_t)(uintptr_t)addr + size);
 
-    if (start >= phys_mem_total)
+    if ((perm & USER_PERM_W) && (perm & USER_PERM_X))
         return 0;
 
-    for (uint64_t page = start; page < end; page += PAGE_SIZE)
+    uint64_t *pt = get_or_create_pt_for_user(pml4, va);
+    if (!pt)
+        return 0;
+
+    uint64_t v = pa | PTE_P;
+    if (!(perm & USER_PERM_NONE))
     {
-        if (page >= phys_mem_total)
-            break;
+        v |= PTE_U;
+        if (perm & USER_PERM_W)
+            v |= PTE_W;
 
-        uint64_t *pt = get_or_create_pt_for_user(pml4, page);
-        if (!pt)
-        {
-            /* уже изменённые страницы тоже надо сбросить */
-            tlb_flush_range((uint64_t)(uintptr_t)pml4, start, page - start + PAGE_SIZE);
-            return 0;
-        }
-
-        uint64_t *pte = &pt[PT_IDX(page)];
-
-        *pte |= PTE_U;
-        if (nx)
-            *pte |= nx_mask();
-        else
-            *pte &= ~PTE_NX;
+        if (perm & USER_PERM_COW)
+            v |= PTE_COW;
     }
+    if ((perm & USER_PERM_NONE) || !(perm & USER_PERM_X))
+        v |= nx_mask();
 
-    tlb_flush_range((uint64_t)(uintptr_t)pml4, start, end - start);
+    pt[PT_IDX(va)] = v;
+    tlb_flush_range(virt_to_phys(pml4), va, PAGE_SIZE);
     return 1;
 }
 
-int paging_protect_user_image(uint64_t *pml4, void *image, size_t size,
-                              const user_region_t *regions, size_t nregions)
+int paging_unmap_user_page(uint64_t *pml4, uint64_t va)
 {
-    if (!pml4 || !image || size == 0 || (nregions && !regions))
+    if (!pml4 || !is_user_addr(va))
         return 0;
 
-    uint64_t base = (uint64_t)(uintptr_t)image;
-    uint64_t start = ALIGN_DOWN_4KB(base);
-    uint64_t end = ALIGN_UP_4KB(base + size);
+    uint64_t page = ALIGN_DOWN_4KB(va);
+    uint64_t e4 = pml4[PML4_IDX(page)];
 
-    if (end <= start || end > phys_mem_total)
+    if (!(e4 & PTE_P) || (e4 & PTE_PS))
+        return 0;
+    uint64_t *pdpt = phys_to_virt(e4 & PTE_ADDR);
+    uint64_t e3 = pdpt[PDPT_IDX(page)];
+    if (!(e3 & PTE_P) || (e3 & PTE_PS))
+        return 0;
+    uint64_t *pd = phys_to_virt(e3 & PTE_ADDR);
+    uint64_t e2 = pd[PD_IDX(page)];
+    if (!(e2 & PTE_P) || (e2 & PTE_PS))
         return 0;
 
-    int ok = 1;
+    uint64_t *pt = phys_to_virt(e2 & PTE_ADDR);
+    if (!(pt[PT_IDX(page)] & PTE_P))
+        return 0;
+
+    pt[PT_IDX(page)] = 0;
+    tlb_flush_range(virt_to_phys(pml4), page, PAGE_SIZE);
+    return 1;
+}
+
+
+uint32_t paging_unmap_user_range(uint64_t *pml4, uint64_t start, uint64_t end)
+{
+    if (!pml4)
+        return 0;
+
+    start = ALIGN_DOWN_4KB(start);
+    end = ALIGN_UP_4KB(end);
+    if (end <= start || !is_user_addr(start))
+        return 0;
+
+    uint32_t n = 0;
 
     for (uint64_t page = start; page < end; page += PAGE_SIZE)
     {
-        int covered = 0, w = 0, x = 0;
-
-        for (size_t i = 0; i < nregions; i++)
-        {
-            if (regions[i].size == 0)
-                continue;
-            uint64_t rs = base + regions[i].offset;
-            uint64_t re = rs + regions[i].size;
-            if (re < rs)
-            {
-                ok = 0;
-                break;
-            }
-            if (rs < page + PAGE_SIZE && re > page)
-            {
-                covered = 1;
-                if (regions[i].perm & USER_PERM_W)
-                    w = 1;
-                if (regions[i].perm & USER_PERM_X)
-                    x = 1;
-            }
-        }
-
-        if (!covered)
-            w = 1; /* вне регионов — данные */
-
-        if (!ok || (w && x))
-        {
-            ok = 0;
+        if (page >= USER_TOP)
             break;
-        }
 
-        uint64_t *pt = get_or_create_pt_for_user(pml4, page);
-        if (!pt)
+        uint64_t e4 = pml4[PML4_IDX(page)];
+        if (!(e4 & PTE_P) || (e4 & PTE_PS))
+            continue;
+        uint64_t *pdpt = phys_to_virt(e4 & PTE_ADDR);
+        uint64_t e3 = pdpt[PDPT_IDX(page)];
+        if (!(e3 & PTE_P) || (e3 & PTE_PS))
+            continue;
+        uint64_t *pd = phys_to_virt(e3 & PTE_ADDR);
+        uint64_t e2 = pd[PD_IDX(page)];
+        if (!(e2 & PTE_P) || (e2 & PTE_PS))
+            continue;
+        uint64_t *pt = phys_to_virt(e2 & PTE_ADDR);
+
+        if (pt[PT_IDX(page)] & PTE_P)
         {
-            ok = 0;
-            break;
+            pt[PT_IDX(page)] = 0;
+            n++;
         }
-
-        uint64_t *pte = &pt[PT_IDX(page)];
-        uint64_t v = (*pte & ~(PTE_W | PTE_NX)) | PTE_P | PTE_U;
-        if (w)
-            v |= PTE_W;
-        if (!x)
-            v |= nx_mask();
-        *pte = v;
     }
 
-    /* и при ошибке: часть страниц уже изменена */
-    tlb_flush_range((uint64_t)(uintptr_t)pml4, start, end - start);
-    return ok;
+    if (n)
+        tlb_flush_range(virt_to_phys(pml4), start, end - start);
+
+    return n;
 }
 
-int paging_map_user_region(uint64_t *pml4, void *addr, size_t size)
-{
-    return map_user_region(pml4, addr, size, 0);
-}
 
-int paging_map_user_region_nx(uint64_t *pml4, void *addr, size_t size)
+/* Освободить пустые таблицы нижней половины в [start,end); TLB сбросить
+   на всех, у кого активен этот pml4 (вызывающему: после снятия листьев). */
+void paging_trim_user_range(uint64_t *pml4, uint64_t start, uint64_t end)
 {
-    return map_user_region(pml4, addr, size, 1);
-}
-
-void paging_unmap_user_region(uint64_t *pml4, void *addr, size_t size)
-{
-    if (!pml4 || !addr || size == 0)
+    if (!pml4)
+        return;
+    start = ALIGN_DOWN_4KB(start);
+    end = ALIGN_UP_4KB(end);
+    if (end <= start || start >= USER_TOP)
+        return;
+    if (end > USER_TOP)
+        end = USER_TOP;
+    if (end <= start)
         return;
 
-    uint64_t start = ALIGN_DOWN_4KB((uint64_t)(uintptr_t)addr);
-    uint64_t end = ALIGN_UP_4KB((uint64_t)(uintptr_t)addr + size);
+    int freed = 0;
 
-    for (uint64_t page = start; page < end; page += PAGE_SIZE)
+    for (uint64_t va4 = start; va4 < end;)
     {
-        if (page >= phys_mem_total)
-            break;
+        uint32_t i4 = (uint32_t)PML4_IDX(va4);
+        uint64_t next4 = ((uint64_t)(i4 + 1)) << 39;
+        if (next4 == 0 || next4 > end)
+            next4 = end;
 
-        uint64_t pml4e_v = pml4[PML4_IDX(page)];
-        if (!(pml4e_v & PTE_P) || (pml4e_v & PTE_PS))
-            continue;
+        uint64_t e4 = pml4[i4];
+        if ((e4 & PTE_P) && !(e4 & PTE_PS))
+        {
+            uint64_t *pdpt = phys_to_virt(e4 & PTE_ADDR);
 
-        uint64_t *pdpt = (uint64_t *)(pml4e_v & PTE_ADDR);
-        uint64_t pdpte_v = pdpt[PDPT_IDX(page)];
-        if (!(pdpte_v & PTE_P) || (pdpte_v & PTE_PS))
-            continue;
+            for (uint64_t va3 = va4; va3 < next4;)
+            {
+                uint32_t i3 = (uint32_t)PDPT_IDX(va3);
+                uint64_t next3 = ((uint64_t)i4 << 39) +
+                                 ((uint64_t)(i3 + 1) << 30);
+                if (next3 > next4)
+                    next3 = next4;
 
-        uint64_t *pd = (uint64_t *)(pdpte_v & PTE_ADDR);
-        uint64_t pde_v = pd[PD_IDX(page)];
-        if (!(pde_v & PTE_P) || (pde_v & PTE_PS))
-            continue;
+                uint64_t e3 = pdpt[i3];
+                if ((e3 & PTE_P) && !(e3 & PTE_PS))
+                {
+                    uint64_t *pd = phys_to_virt(e3 & PTE_ADDR);
 
-        uint64_t *pt = (uint64_t *)(pde_v & PTE_ADDR);
-        pt[PT_IDX(page)] &= ~PTE_U;
+                    for (uint64_t va2 = va3; va2 < next3;)
+                    {
+                        uint32_t i2 = (uint32_t)PD_IDX(va2);
+                        uint64_t next2 = ((uint64_t)i4 << 39) +
+                                         ((uint64_t)i3 << 30) +
+                                         ((uint64_t)(i2 + 1) << 21);
+                        if (next2 > next3)
+                            next2 = next3;
+
+                        uint64_t e2 = pd[i2];
+                        if ((e2 & PTE_P) && !(e2 & PTE_PS))
+                        {
+                            uint64_t *pt = phys_to_virt(e2 & PTE_ADDR);
+                            int empty = 1;
+                            for (int k = 0; k < 512; k++)
+                                if (pt[k] & PTE_P) { empty = 0; break; }
+                            if (empty)
+                            {
+                                pool_free(pt);
+                                pd[i2] = 0;
+                                freed = 1;
+                            }
+                        }
+                        va2 = next2;
+                    }
+
+                    int empty_pd = 1;
+                    for (int k = 0; k < 512; k++)
+                        if (pd[k] & PTE_P) { empty_pd = 0; break; }
+                    if (empty_pd)
+                    {
+                        pool_free(pd);
+                        pdpt[i3] = 0;
+                        freed = 1;
+                    }
+                }
+                va3 = next3;
+            }
+
+            int empty_pdpt = 1;
+            for (int k = 0; k < 512; k++)
+                if (pdpt[k] & PTE_P) { empty_pdpt = 0; break; }
+            if (empty_pdpt)
+            {
+                pool_free(pdpt);
+                pml4[i4] = 0;
+                freed = 1;
+            }
+        }
+        va4 = next4;
     }
 
-    tlb_flush_range((uint64_t)(uintptr_t)pml4, start, end - start);
+    if (freed)
+        tlb_flush_range(virt_to_phys(pml4), start, end - start);
+}
+
+int paging_get_user_page(const uint64_t *pml4, uint64_t va, uint64_t *out_pa,
+                         uint32_t *out_perm)
+{
+    if (!pml4 || !is_user_addr(va))
+        return 0;
+
+    uint64_t page = ALIGN_DOWN_4KB(va);
+    uint64_t e4 = pml4[PML4_IDX(page)];
+    if (!(e4 & PTE_P) || (e4 & PTE_PS))
+        return 0;
+    const uint64_t *pdpt = phys_to_virt(e4 & PTE_ADDR);
+    uint64_t e3 = pdpt[PDPT_IDX(page)];
+    if (!(e3 & PTE_P) || (e3 & PTE_PS))
+        return 0;
+    const uint64_t *pd = phys_to_virt(e3 & PTE_ADDR);
+    uint64_t e2 = pd[PD_IDX(page)];
+    if (!(e2 & PTE_P) || (e2 & PTE_PS))
+        return 0;
+    const uint64_t *pt = phys_to_virt(e2 & PTE_ADDR);
+    uint64_t e1 = pt[PT_IDX(page)];
+    if (!(e1 & PTE_P))
+        return 0;
+
+    if (out_pa)
+        *out_pa = e1 & PTE_ADDR;
+    if (out_perm)
+        *out_perm = ((e1 & PTE_W) ? USER_PERM_W : 0u) |
+                    ((e1 & PTE_NX) ? 0u : USER_PERM_X) |
+                    ((e1 & PTE_COW) ? USER_PERM_COW : 0u) |
+                    ((e1 & PTE_U) ? 0u : USER_PERM_NONE);
+    return 1;
+}
+
+
+int paging_set_user_page_cow(uint64_t *pml4, uint64_t va)
+{
+    if (!pml4 || !is_user_addr(va))
+        return 0;
+
+    uint64_t page = ALIGN_DOWN_4KB(va);
+    uint64_t e4 = pml4[PML4_IDX(page)];
+    if (!(e4 & PTE_P) || (e4 & PTE_PS))
+        return 0;
+    uint64_t *pdpt = phys_to_virt(e4 & PTE_ADDR);
+    uint64_t e3 = pdpt[PDPT_IDX(page)];
+    if (!(e3 & PTE_P) || (e3 & PTE_PS))
+        return 0;
+    uint64_t *pd = phys_to_virt(e3 & PTE_ADDR);
+    uint64_t e2 = pd[PD_IDX(page)];
+    if (!(e2 & PTE_P) || (e2 & PTE_PS))
+        return 0;
+    uint64_t *pt = phys_to_virt(e2 & PTE_ADDR);
+    uint64_t *pte = &pt[PT_IDX(page)];
+    if (!(*pte & PTE_P))
+        return 0;
+
+    *pte = (*pte & ~PTE_W) | PTE_COW;
+    return 1;
+}
+
+
+int paging_protect_user_page(uint64_t *pml4, uint64_t va, uint32_t perm)
+{
+    if (!pml4 || !is_user_addr(va))
+        return 0;
+
+
+    if ((perm & USER_PERM_W) && (perm & USER_PERM_X))
+        return 0;
+
+    uint64_t page = ALIGN_DOWN_4KB(va);
+    uint64_t e4 = pml4[PML4_IDX(page)];
+    if (!(e4 & PTE_P) || (e4 & PTE_PS))
+        return 0;
+    uint64_t *pdpt = phys_to_virt(e4 & PTE_ADDR);
+    uint64_t e3 = pdpt[PDPT_IDX(page)];
+    if (!(e3 & PTE_P) || (e3 & PTE_PS))
+        return 0;
+    uint64_t *pd = phys_to_virt(e3 & PTE_ADDR);
+    uint64_t e2 = pd[PD_IDX(page)];
+    if (!(e2 & PTE_P) || (e2 & PTE_PS))
+        return 0;
+    uint64_t *pt = phys_to_virt(e2 & PTE_ADDR);
+    uint64_t *pte = &pt[PT_IDX(page)];
+    if (!(*pte & PTE_P))
+        return 0;
+
+    uint64_t v = (*pte & PTE_ADDR) | PTE_P;
+    if (!(perm & USER_PERM_NONE))
+    {
+        v |= PTE_U;
+        if (perm & USER_PERM_W)
+            v |= PTE_W;
+
+        if (perm & USER_PERM_COW)
+            v |= PTE_COW;
+    }
+    if ((perm & USER_PERM_NONE) || !(perm & USER_PERM_X))
+        v |= nx_mask();
+    *pte = v;
+
+    tlb_flush_range(virt_to_phys(pml4), page, PAGE_SIZE);
+    return 1;
 }
 
 void paging_destroy_user_task(uint64_t *pml4)
@@ -458,27 +478,169 @@ void paging_destroy_user_task(uint64_t *pml4)
     if (!pml4)
         return;
 
-    for (int i4 = 0; i4 < 512; i4++)
+    /* Только нижняя половина: верхняя ссылается на таблицы ядра. */
+    for (uint32_t i4 = 0; i4 < PML4_USER_SLOTS; i4++)
     {
         if (!(pml4[i4] & PTE_P) || (pml4[i4] & PTE_PS))
             continue;
-        uint64_t *pdpt = (uint64_t *)(pml4[i4] & PTE_ADDR);
+        uint64_t *pdpt = phys_to_virt(pml4[i4] & PTE_ADDR);
 
         for (int i3 = 0; i3 < 512; i3++)
         {
             if (!(pdpt[i3] & PTE_P) || (pdpt[i3] & PTE_PS))
                 continue;
-            uint64_t *pd = (uint64_t *)(pdpt[i3] & PTE_ADDR);
+            uint64_t *pd = phys_to_virt(pdpt[i3] & PTE_ADDR);
 
             for (int i2 = 0; i2 < 512; i2++)
             {
                 if (!(pd[i2] & PTE_P) || (pd[i2] & PTE_PS))
                     continue;
-                pool_free((uint64_t *)(pd[i2] & PTE_ADDR));
+                pool_free(phys_to_virt(pd[i2] & PTE_ADDR));
             }
             pool_free(pd);
         }
         pool_free(pdpt);
     }
     pool_free(pml4);
+}
+
+
+/* W^X образа ядра: 4-КиБ листы по секциям link.ld. */
+
+extern char _text_start[], _text_end[];
+extern char _rodata_start[], _rodata_end[];
+extern char _data_start[], _data_end[];
+extern char _bss_start[], _bss_end[];
+
+#define WX_SECTIONS_MAX 8u
+
+typedef struct
+{
+    uint64_t start;   /* первая страница секции (выровнена вниз) */
+    uint64_t end;     /* конец (выровнен вверх)                   */
+    uint64_t flags;   /* PTE-флаги листа                          */
+} wx_section_t;
+
+
+static wx_section_t g_wx_sec[WX_SECTIONS_MAX];
+static uint32_t     g_wx_sec_count;
+static int          g_wx_done;
+
+static uint64_t *wx_table(void)
+{
+    return pool_alloc();
+}
+
+/* Лист 4 КиБ в окне образа; PT создаётся по пути. */
+static void wx_set_leaf(uint64_t *pd, uint64_t va, uint64_t pa, uint64_t flags)
+{
+    uint32_t i2 = PD_IDX(va);
+    uint64_t *pt = NULL;
+
+    if (!(pd[i2] & PTE_P))
+    {
+        pt = wx_table();
+        if (!pt)
+            return;                        /* OOM: блок останется пустым */
+        pd[i2] = virt_to_phys(pt) | PTE_P | PTE_W;   /* U/S = 0 */
+    }
+    else
+    {
+        if (pd[i2] & PTE_PS)
+            return;                        /* 2-МиБ запись на пути */
+        pt = phys_to_virt(pd[i2] & PTE_ADDR);
+    }
+
+    pt[PT_IDX(va)] = pa | flags;
+}
+
+static void wx_collect_sections(void)
+{
+    uint64_t nx = paging_nx_usable() ? PTE_NX : 0ULL;
+
+    g_wx_sec_count = 0;
+
+    /* .text: RX (P, без W, без NX) */
+    g_wx_sec[g_wx_sec_count].start = (uint64_t)_text_start & PAGE_MASK;
+    g_wx_sec[g_wx_sec_count].end   = PAGE_ALIGN_UP((uint64_t)_text_end);
+    g_wx_sec[g_wx_sec_count].flags = PTE_P;
+    g_wx_sec_count++;
+
+    /* .rodata: R NX (P, без W, NX) */
+    g_wx_sec[g_wx_sec_count].start = (uint64_t)_rodata_start & PAGE_MASK;
+    g_wx_sec[g_wx_sec_count].end   = PAGE_ALIGN_UP((uint64_t)_rodata_end);
+    g_wx_sec[g_wx_sec_count].flags = PTE_P | nx;
+    g_wx_sec_count++;
+
+    /* .data: RW NX (P|W|NX) — данные ядра пишутся в рантайме */
+    if ((uint64_t)_data_end > (uint64_t)_data_start)
+    {
+        g_wx_sec[g_wx_sec_count].start = (uint64_t)_data_start & PAGE_MASK;
+        g_wx_sec[g_wx_sec_count].end   = PAGE_ALIGN_UP((uint64_t)_data_end);
+        g_wx_sec[g_wx_sec_count].flags = PTE_P | PTE_W | nx;
+        g_wx_sec_count++;
+    }
+
+    /* .bss: RW NX — то же (нули, стек, статические структуры) */
+    if ((uint64_t)_bss_end > (uint64_t)_bss_start)
+    {
+        g_wx_sec[g_wx_sec_count].start = (uint64_t)_bss_start & PAGE_MASK;
+        g_wx_sec[g_wx_sec_count].end   = PAGE_ALIGN_UP((uint64_t)_bss_end);
+        g_wx_sec[g_wx_sec_count].flags = PTE_P | PTE_W | nx;
+        g_wx_sec_count++;
+    }
+}
+
+void paging_wx_init(void)
+{
+    if (g_wx_done)
+        return;
+
+    if (!g_kernel_pml4)
+    {
+        return;
+    }
+
+    uint64_t e4 = g_kernel_pml4[PML4_KERNEL_IMAGE];
+    if (!(e4 & PTE_P) || (e4 & PTE_PS))
+    {
+        return;
+    }
+
+    uint64_t *pdpt = (uint64_t *)phys_to_virt(e4 & PTE_ADDR);
+    uint32_t i3 = PDPT_IDX(KERNEL_VMA);   /* 510 */
+
+    if (pdpt[i3] & PTE_PS)
+    {
+        return;
+    }
+
+    wx_collect_sections();
+
+    uint64_t *pd = wx_table();
+    if (!pd)
+    {
+        return;
+    }
+
+    for (uint32_t s = 0; s < g_wx_sec_count; s++)
+    {
+        const wx_section_t *sec = &g_wx_sec[s];
+
+        for (uint64_t va = sec->start; va < sec->end; va += PAGE_SIZE)
+        {
+            uint64_t pa = va - KERNEL_VMA;
+
+            wx_set_leaf(pd, va, pa, sec->flags);
+        }
+    }
+
+    /* Переключить PDPT[510] на новый PD (PA не меняются). */
+    pdpt[i3] = virt_to_phys(pd) | PTE_P | PTE_W;   /* U/S = 0 */
+
+    uint64_t cr3 = read_cr3();
+    write_cr3(cr3);
+
+    g_wx_done = 1;
+
 }

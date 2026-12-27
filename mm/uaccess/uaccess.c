@@ -1,41 +1,68 @@
 #include "mm/uaccess/uaccess.h"
 #include "mm/paging/paging.h"
+#include "mm/pmm/pmm.h"
+#include "mm/vma.h"
+#include "mm/fault.h"
 #include "kernel/sched/multitask/multitask.h"
+#include "lib/string/string.h"
+#include <asm/extable.h>
+#include <asm/smp.h>
+#include <asm/cpu.h>
 
-#define PTE_P 1ULL
-#define PTE_W (1ULL << 1)
-#define PTE_U (1ULL << 2)
-#define PTE_PS (1ULL << 7)
-#define PTE_ADDR 0x000FFFFFFFFFF000ULL
-#define PAGE_SZ 4096ULL
 
-#define PML4_IDX(va) (((va) >> 39) & 0x1FF)
-#define PDPT_IDX(va) (((va) >> 30) & 0x1FF)
-#define PD_IDX(va) (((va) >> 21) & 0x1FF)
-#define PT_IDX(va) (((va) >> 12) & 0x1FF)
+/* Проверка по VMA для ещё не выданных demand-страниц. */
+static int page_is_vma_ok(const uint64_t *pml4, uint64_t va, int need_write)
+{
+    /* VMA известны только для текущей задачи. */
+    task_t *cur = get_current_task();
+    mm_t *mm = cur ? task_mm(cur) : NULL;
 
-/* Страница доступна из ring-3: Present и U/S=1 на каждом уровне,
-   без huge-страниц. need_write — ещё и R/W=1 на каждом уровне. */
+    if (!mm || mm->pml4 != pml4)
+        return 0;
+    if (va < mm->mmap_min_addr)
+        return 0;
+
+    vma_t *v = vma_find(mm, va);
+    if (!v)
+    {
+        /* Стек: одна страница ниже начала в пределах stack_limit. */
+        vma_t *n = vma_find_next(mm, va);
+        if (!n || !(n->flags & VMA_GROWSDOWN))
+            return 0;
+        if (PAGE_ALIGN_DOWN(va) + PAGE_SIZE < n->start ||
+            va < USER_TOP - mm->stack_limit)
+            return 0;
+        v = n;
+    }
+    if (v->prot & VMA_PROT_NONE)
+        return 0;
+    if (need_write && !(v->prot & VMA_W))
+        return 0;
+    return 1;
+}
+/* Страница доступна из ring-3: P|U на всех уровнях, W при записи. */
 static int page_is_user(const uint64_t *pml4, uint64_t va, int need_write)
 {
     uint64_t need = PTE_P | PTE_U | (need_write ? PTE_W : 0);
 
     uint64_t e = pml4[PML4_IDX(va)];
     if ((e & (need | PTE_PS)) != need)
-        return 0;
+        return ((e & PTE_P) == 0) ? page_is_vma_ok(pml4, va, need_write) : 0;
 
-    const uint64_t *pdpt = (const uint64_t *)(uintptr_t)(e & PTE_ADDR);
+    const uint64_t *pdpt = phys_to_virt(e & PTE_ADDR);
     e = pdpt[PDPT_IDX(va)];
     if ((e & (need | PTE_PS)) != need)
-        return 0;
+        return ((e & PTE_P) == 0) ? page_is_vma_ok(pml4, va, need_write) : 0;
 
-    const uint64_t *pd = (const uint64_t *)(uintptr_t)(e & PTE_ADDR);
+    const uint64_t *pd = phys_to_virt(e & PTE_ADDR);
     e = pd[PD_IDX(va)];
     if ((e & (need | PTE_PS)) != need)
-        return 0;
+        return ((e & PTE_P) == 0) ? page_is_vma_ok(pml4, va, need_write) : 0;
 
-    const uint64_t *pt = (const uint64_t *)(uintptr_t)(e & PTE_ADDR);
+    const uint64_t *pt = phys_to_virt(e & PTE_ADDR);
     e = pt[PT_IDX(va)];
+    if ((e & PTE_P) == 0)             /* лист ещё не выдан (demand) */
+        return page_is_vma_ok(pml4, va, need_write);
     return (e & need) == need;
 }
 
@@ -49,7 +76,7 @@ static int range_ok(uint64_t *pml4, uint64_t uaddr, size_t len, int need_write)
         return 0;
 
     uint64_t end = uaddr + len;
-    for (uint64_t page = uaddr & ~(PAGE_SZ - 1); page < end; page += PAGE_SZ)
+    for (uint64_t page = uaddr & ~(PAGE_SIZE - 1); page < end; page += PAGE_SIZE)
     {
         if (!page_is_user(pml4, page, need_write))
             return 0;
@@ -72,7 +99,7 @@ int user_range_ok_current(uint64_t uaddr, size_t len)
     task_t *cur = get_current_task();
     if (!cur)
         return 0;
-    return user_range_ok(cur->page_table, uaddr, len);
+    return user_range_ok(task_pml4(cur), uaddr, len);
 }
 
 int user_range_ok_current_write(uint64_t uaddr, size_t len)
@@ -80,33 +107,94 @@ int user_range_ok_current_write(uint64_t uaddr, size_t len)
     task_t *cur = get_current_task();
     if (!cur)
         return 0;
-    return user_range_ok_write(cur->page_table, uaddr, len);
+    return user_range_ok_write(task_pml4(cur), uaddr, len);
 }
 
-int user_str_len(const char *s, size_t cap)
+/* Копия через extable: при #PF fixup возвращает остаток n; при SMAP — stac/clac. */
+static inline int ua_smap_on(void)
+{
+    return (cpu_read_cr4() & CR4_SMAP) != 0;
+}
+
+static size_t raw_copy_from(void *dst, const void *src, size_t n)
+{
+    int ac = ua_smap_on();
+
+    if (ac)
+        stac();
+    __asm__ volatile(
+        "1: rep movsb\n"
+        "2:\n"
+        _ASM_EXTABLE(1b, 2b)
+        : "+D"(dst), "+S"(src), "+c"(n)
+        :
+        : "memory");
+    if (ac)
+        clac();
+    return n;
+}
+
+static size_t raw_copy_to(void *dst, void *src, size_t n)
+{
+    int ac = ua_smap_on();
+
+    if (ac)
+        stac();
+    __asm__ volatile(
+        "1: rep movsb\n"
+        "2:\n"
+        _ASM_EXTABLE(1b, 2b)
+        : "+D"(dst), "+S"(src), "+c"(n)
+        :
+        : "memory");
+    if (ac)
+        clac();
+    return n;
+}
+
+/* Выдать demand-страницы и разорвать CoW перед копией. */
+static void ua_fault_in(uint64_t uaddr, size_t len, int write)
 {
     task_t *cur = get_current_task();
-    if (!s || cap == 0 || !cur || !cur->page_table)
+    mm_t *mm = cur ? task_mm(cur) : NULL;
+
+    if (!mm || uaddr >= USER_TOP || len > USER_TOP - uaddr)
+        return;
+    (void)mm_fault_in(mm, uaddr, len, write);
+}
+
+int user_strlen(const char *s, size_t cap)
+{
+    task_t *cur = get_current_task();
+    if (!s || cap == 0 || !cur || !task_pml4(cur))
         return -1;
 
     uint64_t addr = (uint64_t)(uintptr_t)s;
     size_t i = 0;
+    char buf[64];
 
     while (i < cap)
     {
         uint64_t cur_addr = addr + i;
-        if (cur_addr >= USER_TOP || !page_is_user(cur->page_table, cur_addr, 0))
+        if (cur_addr >= USER_TOP)
+            return -1;
+        ua_fault_in(cur_addr, 1, 0);
+        if (!page_is_user(task_pml4(cur), cur_addr, 0))
             return -1;
 
-        /* проверена целая страница — сканируем до её конца */
-        size_t in_page = (size_t)(PAGE_SZ - (cur_addr & (PAGE_SZ - 1)));
+        /* Читаем страницу через extable-копию. */
+        size_t in_page = (size_t)(PAGE_SIZE - (cur_addr & (PAGE_SIZE - 1)));
         if (in_page > cap - i)
             in_page = cap - i;
+        if (in_page > sizeof(buf))
+            in_page = sizeof(buf);
 
-        const char *p = (const char *)(uintptr_t)cur_addr;
+        if (raw_copy_from(buf, (const void *)(uintptr_t)cur_addr, in_page))
+            return -1;
+
         for (size_t k = 0; k < in_page; k++)
         {
-            if (p[k] == '\0')
+            if (buf[k] == '\0')
                 return (int)(i + k);
         }
         i += in_page;
@@ -114,75 +202,142 @@ int user_str_len(const char *s, size_t cap)
     return -1;
 }
 
-/* ── Учёт блоков задачи и безопасное снятие U/S ─────────────────────── */
 
-/* Пересекает ли байтовый диапазон [base, base+len) страницу [page, page+4K). */
-static int range_hits_page(const void *base, size_t len, uint64_t page)
+/* Supervisor-страница текущей таблицы: U=0 хотя бы на одном уровне. */
+static int page_is_kernel(const uint64_t *pml4, uint64_t va, int need_write)
 {
-    if (!base || len == 0)
+    uint64_t need = PTE_P | (need_write ? PTE_W : 0);
+    int user_ok = 1; /* эффективный U/S = AND по всем уровням */
+
+    uint64_t e = pml4[PML4_IDX(va)];
+    if ((e & need) != need || (e & PTE_PS))
         return 0;
+    user_ok &= !!(e & PTE_U);
+    const uint64_t *pdpt = phys_to_virt(e & PTE_ADDR);
 
-    uint64_t s = (uint64_t)(uintptr_t)base;
-    uint64_t e = s + len;
-    if (e < s)
-        e = UINT64_MAX;
+    e = pdpt[PDPT_IDX(va)];
+    if ((e & need) != need)
+        return 0;
+    user_ok &= !!(e & PTE_U);
+    if (e & PTE_PS)
+        return !user_ok; /* 1 ГиБ страница */
+    const uint64_t *pd = phys_to_virt(e & PTE_ADDR);
 
-    return s < page + PAGE_SZ && e > page;
+    e = pd[PD_IDX(va)];
+    if ((e & need) != need)
+        return 0;
+    user_ok &= !!(e & PTE_U);
+    if (e & PTE_PS)
+        return !user_ok; /* 2 МиБ страница */
+    const uint64_t *pt = phys_to_virt(e & PTE_ADDR);
+
+    e = pt[PT_IDX(va)];
+    if ((e & need) != need)
+        return 0;
+    user_ok &= !!(e & PTE_U);
+    return !user_ok; /* supervisor-страница: U=0 хотя бы на одном уровне */
 }
 
-/* Страница всё ещё нужна задаче: образ, стек или любой записанный блок. */
-static int page_in_use(const task_t *t, uint64_t page)
+/* Страницы supervisor в текущей таблице. */
+static int ua_pages_are_supervisor(uint64_t uaddr, size_t len, int need_write)
 {
-    if (range_hits_page(t->user_mem, t->user_mem_size, page))
-        return 1;
-    if (range_hits_page(t->user_stack, t->user_stack_size, page))
-        return 1;
+    uint64_t cr3;
+    __asm__ volatile("mov %%cr3, %0" : "=r"(cr3));
+    const uint64_t *pml4 = phys_to_virt(cr3 & PTE_ADDR);
 
-    for (int i = 0; i < USER_ALLOC_MAX; i++)
+    uint64_t end = uaddr + len;
+    for (uint64_t page = uaddr & PAGE_MASK; page < end; page += PAGE_SIZE)
     {
-        if (range_hits_page(t->user_allocs[i].ptr, t->user_allocs[i].size, page))
-            return 1;
+        if (!page_is_kernel(pml4, page, need_write))
+            return 0;
+    }
+    return 1;
+}
+
+/* 1, если буфер принадлежит ядру, а не user-памяти. */
+int ua_is_kernel_buf(const void *p, size_t len)
+{
+    uint64_t va = (uint64_t)(uintptr_t)p;
+
+    if (!p)
+        return 0;
+    if (va >= USER_TOP)
+        return 1;
+    if (len == 0)
+        len = 1;
+    if (len > USER_TOP - va)
+        return 0;
+    return ua_pages_are_supervisor(va, len, 0);
+}
+
+/* Найти fixup в __ex_table для rip. */
+
+int fixup_exception(uint64_t *rip)
+{
+    if (!rip)
+        return 0;
+
+    for (const struct exception_table_entry *e = __ex_table_start;
+         e < __ex_table_end; e++)
+    {
+        if (ex_insn(e) != *rip)
+            continue;
+
+        *rip = ex_fixup(e);
+        return 1;
     }
     return 0;
 }
 
-user_alloc_t *user_alloc_find(task_t *t, const void *ptr)
+int copy_from_user(void *dst, const void *src, size_t n)
 {
-    if (!t || !ptr)
-        return NULL;
+    if (n == 0)
+        return UACCESS_OK;
+    if (!dst || !src)
+        return UACCESS_EFAULT;
 
-    for (int i = 0; i < USER_ALLOC_MAX; i++)
-    {
-        if (t->user_allocs[i].ptr == ptr)
-            return &t->user_allocs[i];
-    }
-    return NULL;
+    uint64_t ua = (uint64_t)(uintptr_t)src;
+    /* src пришёл из ring-3: только user-половина. Адрес ядра здесь — всегда
+       отказ; ядро свои буферы копирует обычным memcpy(). */
+    ua_fault_in(ua, n, 0);
+
+    /* Предпроверка диапазона. */
+    if (!user_range_ok_current(ua, n))
+        return UACCESS_EFAULT;
+
+    /* extable: ошибка доступа -> EFAULT. */
+    return raw_copy_from(dst, src, n) ? UACCESS_EFAULT : UACCESS_OK;
 }
 
-user_alloc_t *user_alloc_slot(task_t *t)
+int copy_to_user(void *dst, const void *src, size_t n)
 {
-    if (!t)
-        return NULL;
+    if (n == 0)
+        return UACCESS_OK;
+    if (!dst || !src)
+        return UACCESS_EFAULT;
 
-    for (int i = 0; i < USER_ALLOC_MAX; i++)
-    {
-        if (t->user_allocs[i].ptr == NULL)
-            return &t->user_allocs[i];
-    }
-    return NULL;
+    uint64_t ua = (uint64_t)(uintptr_t)dst;
+    ua_fault_in(ua, n, 1);
+
+    if (!user_range_ok_current_write(ua, n))
+        return UACCESS_EFAULT;
+
+    return raw_copy_to(dst, (void *)src, n) ? UACCESS_EFAULT : UACCESS_OK;
 }
 
-void user_pages_release(task_t *t, const void *addr, size_t size)
+int strncpy_from_user(char *dst, const char *src, size_t cap)
 {
-    if (!t || !t->page_table || !addr || size == 0)
-        return;
+    if (!dst || !src || cap == 0)
+        return UACCESS_EFAULT;
 
-    uint64_t start = (uint64_t)(uintptr_t)addr & ~(PAGE_SZ - 1);
-    uint64_t end = ((uint64_t)(uintptr_t)addr + size + PAGE_SZ - 1) & ~(PAGE_SZ - 1);
+    int len = user_strlen(src, cap); /* постранично + поиск '\0' */
 
-    for (uint64_t page = start; page < end; page += PAGE_SZ)
-    {
-        if (!page_in_use(t, page))
-            paging_unmap_user_region(t->page_table, (void *)(uintptr_t)page, PAGE_SZ);
-    }
+    if (len < 0)
+        return UACCESS_EFAULT;
+
+    /* Не memcpy: при SMAP нужны stac/clac и extable. */
+    if (len > 0 && raw_copy_from(dst, src, (size_t)len))
+        return UACCESS_EFAULT;
+    dst[len] = '\0';
+    return len;
 }

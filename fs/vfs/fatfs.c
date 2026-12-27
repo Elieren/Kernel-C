@@ -1,11 +1,12 @@
 /* Backend VFS поверх fs/fat16. Дескриптор — это id записи и позиция.
  * Операция целиком (lookup и всё остальное) — один запрос к fsd, поэтому
- * она атомарна относительно других операций ФС. */
+ * она атомарна относительно других операций ФС. Указатели в struct fat_call — адреса ядра. */
 #include "vfs.h"
 #include "fs/fat16/fs.h"
 #include "fs/fsd/fsd.h"
 #include "lib/string/string.h"
 #include "mm/malloc/malloc.h"
+#include "mm/vmalloc/vmalloc.h"
 
 static int to_vfs_error(long rc)
 {
@@ -127,12 +128,13 @@ static int do_open(vfs_file_t *f, const char *path, int flags)
     }
     else if (writing)
     {
-        int rc = fs_claim(id); /* один пишущий процесс на файл */
+        uint64_t token = (uint64_t)(uintptr_t)f;
+        int rc = fs_claim(id, token); /* один пишущий writer-fd на файл */
         if (rc == FS_OK && (flags & O_TRUNC))
         {
-            rc = fs_truncate(id);
+            rc = fs_truncate(id, token);
             if (rc != FS_OK)
-                fs_unclaim(id);
+                fs_unclaim(id, token);
         }
         if (rc != FS_OK)
             return to_vfs_error(rc);
@@ -141,12 +143,6 @@ static int do_open(vfs_file_t *f, const char *path, int flags)
     f->node = id;
     f->is_dir = e.is_dir;
     return VFS_OK;
-}
-
-static void do_close(vfs_file_t *f)
-{
-    if ((f->flags & O_ACCMODE) != O_RDONLY)
-        fs_unclaim(f->node);
 }
 
 static long do_read(vfs_file_t *f, void *buf, size_t size)
@@ -168,7 +164,8 @@ static long do_write(vfs_file_t *f, const void *buf, size_t size)
         f->offset = (uint32_t)end;
     }
 
-    long n = fs_write_at(f->node, f->offset, buf, size);
+    long n = fs_write_at(f->node, f->offset, buf, size,
+                         (uint64_t)(uintptr_t)f);
     if (n < 0)
         return to_vfs_error(n);
     f->offset += (uint32_t)n;
@@ -263,12 +260,13 @@ static void *do_load(const char *path, size_t *size)
     if (id < 0 || e.is_dir || !e.size)
         return NULL;
 
-    char *buf = malloc((size_t)e.size + 1);
+    /* файл целиком может быть больше чанка кучи — vmalloc() */
+    char *buf = vmalloc((size_t)e.size + 1);
     if (!buf)
         return NULL;
     if (fs_read_at(id, 0, buf, e.size) != (long)e.size)
     {
-        free(buf);
+        vfree(buf);
         return NULL;
     }
 
@@ -302,7 +300,6 @@ struct fat_call
     }
 
 JOB(open, return do_open(c->f, c->path, c->arg))
-JOB(close, do_close(c->f); return 0)
 JOB(read, return do_read(c->f, c->buf, c->size))
 JOB(write, return do_write(c->f, c->data, c->size))
 JOB(lseek, return do_lseek(c->f, c->offset, c->arg))
@@ -322,8 +319,7 @@ static void fat_close(vfs_file_t *f)
 {
     if ((f->flags & O_ACCMODE) == O_RDONLY)
         return; /* занятости файла нет */
-    struct fat_call c = {.f = f};
-    fs_call(close_job, &c);
+    fs_release_claim((uint64_t)(uintptr_t)f);
 }
 
 static long fat_read(vfs_file_t *f, void *buf, size_t size)
@@ -340,8 +336,7 @@ static long fat_write(vfs_file_t *f, const void *buf, size_t size)
 
 static long fat_lseek(vfs_file_t *f, long offset, int whence)
 {
-    if (whence != SEEK_END)
-        return do_lseek(f, offset, whence); /* состояние ФС не нужно */
+    /* Через fsd: offset разделяемого описания меняется атомарно. */
     struct fat_call c = {.f = f, .offset = offset, .arg = whence};
     return fs_call(lseek_job, &c);
 }

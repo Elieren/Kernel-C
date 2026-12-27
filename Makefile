@@ -56,7 +56,7 @@ QEMU_AUDIO := -audiodev $(AUDIO),id=snd0 -machine pcspk-audiodev=snd0 \
 	$(foreach i,$(shell seq 1 $(AC97)),-device AC97,audiodev=snd0)
 endif
 
-QEMU_RUN := qemu-system-x86_64 -m 512M -smp $(SMP_CPUS) -drive file=$(IMG),format=raw,index=0,media=disk -serial stdio $(QEMU_AUDIO) $(QEMU_OPTS)
+QEMU_RUN := $(QEMU) -accel kvm -accel tcg -m 512M -smp $(SMP_CPUS) -drive file=$(IMG),format=raw,index=0,media=disk -serial stdio $(QEMU_AUDIO) $(QEMU_OPTS)
 
 # =============================================================================
 # Цели

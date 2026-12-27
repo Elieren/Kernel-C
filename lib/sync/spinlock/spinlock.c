@@ -97,16 +97,30 @@ int spin_trylock_irqsave(spinlock_t *l, unsigned long *flags)
  * драйверы; ФС под ним нет, см. fs/fsd/). Не рекурсивный: повторный захват
  * на том же CPU зациклится. */
 static spinlock_t g_bkl = SPINLOCK_INIT;
+/* CPU-владелец BKL (-1 — свободен): нужен panic(can_continue). */
+static atomic_int g_bkl_owner = ATOMIC_VAR_INIT(-1);
+
+static inline void bkl_set_owner(void)
+{
+    atomic_store_explicit(&g_bkl_owner, (int)smp_cpu_index(), memory_order_release);
+}
+
+static inline void bkl_clear_owner(void)
+{
+    atomic_store_explicit(&g_bkl_owner, -1, memory_order_release);
+}
 
 void bkl_lock(void)
 {
     /* держатель BKL не должен быть вытеснен */
     preempt_disable();
     spin_lock(&g_bkl);
+    bkl_set_owner();
 }
 
 void bkl_unlock(void)
 {
+    bkl_clear_owner();
     spin_unlock(&g_bkl);
     preempt_enable();
 }
@@ -114,11 +128,29 @@ void bkl_unlock(void)
 unsigned long bkl_lock_irqsave(void)
 {
     preempt_disable();
-    return spin_lock_irqsave(&g_bkl);
+    unsigned long flags = spin_lock_irqsave(&g_bkl);
+    bkl_set_owner();
+    return flags;
 }
 
 void bkl_unlock_irqrestore(unsigned long flags)
 {
+    bkl_clear_owner();
     spin_unlock_irqrestore(&g_bkl, flags);
     preempt_enable();
+}
+
+int bkl_release_if_held_current(void)
+{
+    if (atomic_load_explicit(&g_bkl_owner, memory_order_acquire) != (int)smp_cpu_index())
+        return 0;
+
+    bkl_clear_owner();
+    spin_unlock(&g_bkl);
+    /* BKL — самый внешний лок; сбрасываем счётчик для вытеснения/завершения. */
+    while (preempt_count() > 0)
+        preempt_enable();
+    if (preempt_count() < 0)
+        this_cpu()->preempt_count = 0;
+    return 1;
 }

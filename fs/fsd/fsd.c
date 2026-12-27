@@ -121,8 +121,7 @@ static void fsd_main(void)
 
 void fsd_start(void)
 {
-    task_t *t = task_create(fsd_main, 0, "fsd");
-    t->unkillable = 1;
+    task_t *t = task_create_ex(fsd_main, 0, "fsd", 0, 1);
     __atomic_store_n(&g_fsd, t, __ATOMIC_RELEASE);
 }
 

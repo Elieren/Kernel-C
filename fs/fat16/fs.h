@@ -34,7 +34,7 @@
 #define FS_ERR_BUSY -11           // файл редактирует другая задача
 #define FS_ERR_BAD_NAME -12       // имя не в формате 8.3 (длинных имён нет)
 
-#define FS_NO_WRITER -1 // файл никто не редактирует
+#define FS_NO_WRITER 0ULL // файл никто не редактирует (claim-токен описания)
 
 #define FS_HAS_CHILDREN 1
 #define FS_NO_CHILDREN 0
@@ -105,19 +105,19 @@ int fs_build_path(int idx, char *buf, size_t size);
 
 /* ===== Работа с файлом по id ===== */
 
-/* Занять файл на запись за текущей задачей и освободить его */
-int fs_claim(int id);
-void fs_unclaim(int id);
+/* Занять файл на запись по токену описания и освободить его. */
+int fs_claim(int id, uint64_t token);
+void fs_unclaim(int id, uint64_t token);
 
 long fs_size(int id);
 long fs_read_at(int id, uint32_t off, void *buf, size_t n);
-long fs_write_at(int id, uint32_t off, const void *buf, size_t n);
-int fs_truncate(int id);
+long fs_write_at(int id, uint32_t off, const void *buf, size_t n, uint64_t token);
+int fs_truncate(int id, uint64_t token);
 
 /* Обход каталога: *slot = 0 в начале; 1 — запись получена, 0 — конец */
 int fs_readdir(int dir_id, uint32_t *slot, fs_entry_t *out);
 
-/* Освободить все файлы, занятые задачей pid. Без блокировок. */
-void fs_release(int pid);
+/* Освободить claim по токену описания; атомарный CAS, безопасно под g_sched_lock. */
+void fs_release_claim(uint64_t token);
 
 #endif // FS_H

@@ -11,6 +11,114 @@
 #define SYSCALL_REALLOC 11
 #define SYSCALL_FREE 12
 #define SYSCALL_KMALLOC_STATS 13
+#define SYSCALL_PMM_STATS 14     /* (pmm_stats_t*) -> 0 | SYS_ERR */
+
+/* memory-syscall'ы: 3 аргумента (rdi, rsi, rdx), mmap только анонимный private; brk/mmap — адрес, остальные — 0. */
+#define SYSCALL_BRK      15 /* (addr) -> новый brk | SYS_ERR                 */
+#define SYSCALL_MMAP     16 /* (addr_hint, len, prot) -> VA | SYS_ERR         */
+#define SYSCALL_MUNMAP   17 /* (addr, len) -> 0 | SYS_ERR                    */
+#define SYSCALL_MPROTECT 18 /* (addr, len, prot) -> 0 | SYS_ERR              */
+#define SYSCALL_MM_INFO  19 /* (mm_info_t*) -> 0 | SYS_ERR */
+
+/* Права mmap/mprotect; W|X запрещён. */
+#define PROT_NONE  0x0
+#define PROT_READ  0x1
+#define PROT_WRITE 0x2
+#define PROT_EXEC  0x4
+
+/* Адресное пространство процесса (SYSCALL_MM_INFO). */
+typedef struct
+{
+    uint64_t vsz;         /* сумма (end-start) всех VMA, байт   */
+    uint64_t rss;         /* present user-страницы (штук)      */
+    uint64_t brk_start;   /* конец .bss образа                      */
+    uint64_t brk_end;     /* текущий brk                            */
+    uint64_t mmap_base;   /* «сверху вниз» аллокатор mmap           */
+    uint64_t stack_limit; /* предел роста стека                     */
+    uint32_t vma_count;   /* сколько VMA занято                     */
+    uint32_t vma_limit;   /* максимум VMA                           */
+} mm_info_t;
+
+/* Состояние физического аллокатора (SYSCALL_PMM_STATS). */
+#define PMM_STATS_ZONES     2  /* zone[0] = DMA32, zone[1] = NORMAL */
+#define PMM_STATS_MAX_ORDER 12 /* размер zone[].free_blocks[]: порядки 0..11 */
+
+typedef struct
+{
+    uint64_t total_pages;    /* все страницы под управлением pmm (usable минус metadata) */
+    uint64_t free_pages;
+    uint64_t used_pages;     /* total_pages - free_pages */
+    uint64_t metadata_bytes; /* массив struct page */
+    uint64_t max_phys_addr;  /* 1 + старший физический адрес карты (boot_info) */
+    uint64_t alloc_calls;    /* pmm_alloc_pages/pmm_alloc_contig с успехом */
+    uint64_t free_calls;     /* принятые pmm_free_pages */
+    uint32_t regions;        /* число регионов карты памяти (boot_info.region_count) */
+    uint32_t usable_regions; /* из них usable (boot_info.usable_count) */
+    struct
+    {
+        uint64_t total_pages;
+        uint64_t free_pages;
+        uint32_t free_blocks[PMM_STATS_MAX_ORDER]; /* блоков каждого порядка */
+    } zone[PMM_STATS_ZONES];
+} pmm_stats_t;
+
+/* Процессы: fork/exec/wait/getpid. */
+#define SYSCALL_FORK   20
+#define SYSCALL_EXEC   21
+#define SYSCALL_WAIT   22
+#define SYSCALL_GETPID 23
+
+/* Список процессов и снимок VMA (SYSCALL_PROC_LIST/VMA_LIST). */
+#define SYSCALL_PROC_LIST 24
+#define SYSCALL_VMA_LIST  25
+
+/* Запись о процессе (SYSCALL_PROC_LIST). */
+typedef struct
+{
+    uint32_t pid;
+    char     name[16];  /* '\0'-терминированная копия имени задачи */
+    uint64_t vsz;       /* байт  */
+    uint64_t rss;       /* байт  */
+    uint32_t vma_count; /* штук  */
+    uint32_t pad;
+} proc_info_t;
+
+/* Запись о VMA (SYSCALL_VMA_LIST). prot: W=0x1, X=0x2, NONE=0x4 (R неявный); flags — отдельное поле (SHARED=0x4).
+ * VMA_INFO_NONE=0x4 — расширение ABI: проверять до W/X; размер структуры не менялся. */
+typedef struct
+{
+    uint64_t start;
+    uint64_t end;
+    uint32_t prot;   /* VMA_INFO_W | VMA_INFO_X | VMA_INFO_NONE (R неявный) */
+    uint32_t flags;  /* VMA_INFO_GROWSDOWN | ANON | FILE | MALLOC | ...     */
+} vma_info_t;
+
+/* Биты vma_info_t.prot/flags (копия VMA_* из mm/vma.h). */
+#define VMA_INFO_W         0x1u  /* запись разрешена (prot)                  */
+#define VMA_INFO_X         0x2u  /* исполнение разрешено (prot)              */
+#define VMA_INFO_NONE      0x4u  /* PROT_NONE: доступа из ring 3 нет (prot)  */
+#define VMA_INFO_SHARED    0x4u  /* файл/shared — пока не используется (flags) */
+#define VMA_INFO_GROWSDOWN 0x8u  /* стек: растёт вниз до stack_limit         (flags) */
+#define VMA_INFO_ANON      0x10u /* анонимная (demand paging)                (flags) */
+#define VMA_INFO_FILE      0x20u /* файл — пока не используется              (flags) */
+#define VMA_INFO_MALLOC    0x40u /* блок SYSCALL_MALLOC (10/11/12)           (flags) */
+#define VMA_INFO_MALLOC_CONT 0x80u /* не первый кусок разрезанного malloc-блока (flags) */
+
+_Static_assert(VMA_INFO_NONE == 0x4u, "ABI: VMA_INFO_NONE must stay 0x4");
+_Static_assert((VMA_INFO_NONE & (VMA_INFO_W | VMA_INFO_X)) == 0,
+               "ABI: VMA_INFO_NONE must not overlap prot W/X bits");
+
+/* Сохранённые регистры isr80 (первые 7 полей). */
+struct syscall_regs
+{
+    uint64_t rax;
+    uint64_t rdi;
+    uint64_t rsi;
+    uint64_t rdx;
+    uint64_t r10;
+    uint64_t r8;
+    uint64_t r9;
+};
 
 /* Питание */
 #define SYSCALL_POWER_OFF 100

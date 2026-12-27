@@ -39,3 +39,28 @@
     swapgs
 %%done:
 %endmacro
+
+; SANITIZE_FLAGS — сбросить DF/AC из ring 3 (pushfq/popfq: clac #UD без SMAP)
+%macro SANITIZE_FLAGS 0
+    cld
+    pushfq
+    and qword [rsp], ~0x40000
+    popfq
+%endmacro
+
+; IRETQ_USER_RSP_CHECK — перед SWAPGS_IF_USER: канонический RSP ring-3, иначе kill
+extern user_bad_frame_exit
+
+%macro IRETQ_USER_RSP_CHECK 0
+    test byte [rsp + 8], 3
+    jz %%ok
+    push rax
+    mov rax, [rsp + 32]        ; RSP из кадра (rip,cs,rflags,rsp,ss)
+    shr rax, 47
+    test rax, rax
+    pop rax
+    jz %%ok
+    and rsp, -16
+    call user_bad_frame_exit
+%%ok:
+%endmacro

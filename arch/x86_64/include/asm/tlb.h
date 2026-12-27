@@ -4,14 +4,18 @@
 #include <stdint.h>
 #include <stddef.h>
 
-/* TLB shootdown. После изменения PTE вызвать tlb_flush_range(), и только после
- * возврата освобождать или переиспользовать страницу. */
+/* TLB shootdown: tlb_flush_mm() для процесса, tlb_flush_range() для ядра; страницу освобождать после возврата. */
 
 void tlb_cpu_online(void);
 void tlb_cpu_offline(void);
 
 /* Вызывать до записи CR3 и с IF=0 */
 void tlb_set_active_root(uint64_t root);
+
+struct mm_struct;
+
+/* Сброс [va, va+size) на ядрах с активным mm; size == 0 — весь TLB. */
+void tlb_flush_mm(struct mm_struct *mm, uint64_t va, size_t size);
 
 /* Сброс [va, va+size) на всех ядрах, где загружен pml4 (0 — на всех);
  * size == 0 — сбросить TLB целиком. Ждёт ack. */

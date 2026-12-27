@@ -2,6 +2,8 @@
 #define MULTITASK_H
 
 #include "mm/paging/paging.h"
+#include "mm/layout.h"   /* PAGE_SIZE */
+#include "mm/mm_struct.h"
 #include <stdint.h>
 #include <stddef.h>
 
@@ -13,6 +15,9 @@
 #define KSTACK_SIZE (32 * 1024) /* дефолтный размер стека ядра задачи */
 #define TASK_NAME_MAX 32
 
+/* bounce-буфер файлового I/O, 64 КиБ на задачу; выделяется лениво */
+#define TASK_IO_BUF_SIZE (64u * 1024u)
+
 typedef enum
 {
     TASK_RUNNING,
@@ -21,6 +26,8 @@ typedef enum
     TASK_ZOMBIE
 } task_state_t;
 
+struct task_wait_entry;
+
 typedef struct task
 {
     int pid;
@@ -28,18 +35,22 @@ typedef struct task
     uint64_t *regs;
     void *kstack;
     size_t kstack_size;
+    uint8_t kstack_guarded; /* 1 — стек из vmalloc_guarded (guard снизу)     */
+    void *io_buf; /* bounce-буфер файлового I/O, лениво */
     int exit_code;
+    int ppid;               /* кто создал задачу (для wait) */
     struct task *next;      /* кольцевой список задач */
     struct task *znext;     /* список зомби (отдельный указатель!) */
-    void *user_mem;         // указатель на .user память
-    size_t user_mem_size;   // размер .user памяти
-    void *user_stack;       // отдельный, замапленный буфер под user-mode стек
-    size_t user_stack_size; // его размер
+    /* адресное пространство задачи; у kernel-потоков NULL */
+    mm_t *mm;
     char cwd[VFS_PATH_MAX]; /* абсолютный путь; "" — корень */
     char *name;
-    uint64_t *page_table;
-    vfs_file_t fds[VFS_MAX_FDS];
-    user_alloc_t user_allocs[USER_ALLOC_MAX];                       /* блоки из SYSCALL_MALLOC */
+    /* Открытые файлы: разделяемые open file descriptions, refs в vfs_file_t; под g_sched_lock. */
+    vfs_file_t *fds[VFS_MAX_FDS];
+    /* Статусы вышедших детей (wait), защищены g_sched_lock. */
+    struct task_wait_entry *wait_head;
+    /* Запись о собственном выходе для родителя (protected g_sched_lock). */
+    struct task_wait_entry *wait_self;
     uint8_t fpu_state[FPU_STATE_SIZE] __attribute__((aligned(16))); /* FXSAVE */
 
     int cpu;     /* на каком ядре задача исполняется (-1 = нигде) */
@@ -57,6 +68,26 @@ typedef struct task
 #define TASK_KCTL_KILL 2u /* kill отложен до выхода из syscall'а */
 #define TASK_KCTL_DEAD 4u /* kill начат: в такой syscall входить нельзя */
 
+/* Верх стека ядра задачи (для guarded-стека — после guard-страницы). */
+static inline uintptr_t task_kstack_top(const task_t *t)
+{
+    if (!t || !t->kstack)
+        return 0;
+    return (uintptr_t)t->kstack + (t->kstack_guarded ? PAGE_SIZE : 0) +
+           t->kstack_size;
+}
+
+
+static inline mm_t *task_mm(const task_t *t)
+{
+    return t ? t->mm : NULL;
+}
+
+static inline uint64_t *task_pml4(const task_t *t)
+{
+    return (t && t->mm) ? t->mm->pml4 : NULL;
+}
+
 typedef struct task_info
 {
     int pid;
@@ -67,13 +98,25 @@ typedef struct task_info
 void scheduler_init(void);
 /* теперь вместо pid передаём stack_size (0 = дефолт) */
 task_t *task_create(void (*entry)(void), size_t stack_size, const char *name);
+/* То же, но служебные флаги выставляются ДО вставки в кольцо (без гонки). */
+task_t *task_create_ex(void (*entry)(void), size_t stack_size, const char *name,
+                       uint8_t background, uint8_t unkillable);
 int task_list(task_info_t *buf, size_t max);
+
+/* Список процессов с VSZ/RSS/VMA. Возврат: число записей. */
+int task_proc_list(proc_info_t *buf, size_t max);
+
+/* Снимок VMA процесса pid (0 — текущего). Возврат: n или -1. */
+int task_vma_snapshot(int pid, vma_info_t *buf, size_t max);
 int task_stop(int pid);
 void reap_zombies(void);
 void schedule_from_isr(uint64_t *regs, uint64_t **out_regs_ptr);
 
 task_t *get_current_task(void);
 void task_exit(int exit_code);
+
+/* bounce-буфер файлового I/O текущей задачи (лениво, 64 КиБ). */
+void *task_io_buf(void);
 
 /* Усыпить текущую задачу, если cond(arg) ложно. Пробуждения не теряются, но
  * бывают ложные: звать в цикле. Не под спинлоком и не под BKL. */
@@ -89,16 +132,23 @@ void task_wait_irq(void);
 void task_kill_defer_begin(void);
 void task_kill_defer_end(void);
 
-/* regions — права сегментов user_mem (W^X); при 0 user_mem остаётся у вызывающего */
-uint64_t utask_create(void (*entry)(void),
-                      size_t stack_size,
-                      void *user_mem,
-                      size_t user_mem_size,
-                      int argc,
-                      uintptr_t argv_ptr,
-                      const char *name,
-                      const user_region_t *regions,
-                      size_t nregions);
+/* Создать user-процесс из ELF. Возврат: pid или 0. */
+uint64_t task_exec_elf(const void *file_data, size_t file_size,
+                       char *const *argv, int argc, const char *name);
+
+/* fork/exec/wait */
+
+/* fork: клон текущей задачи; pid ребёнка или -1. */
+long task_fork(const uint64_t *gprs, const void *frame);
+
+/* exec: заменить mm и кадр iretq; 0 — mm_new передан задаче, -1 — отказ. */
+struct syscall_regs;
+int task_exec_replace(mm_t *mm_new, uint64_t entry, uint64_t user_rsp,
+                      int argc, uint64_t argv_va,
+                      struct syscall_regs *regs, void *frame);
+
+/* wait: дождаться ребёнка, *code — его код выхода. */
+long task_wait(int pid, int *code);
 
 int task_is_alive(int pid);
 

@@ -1,7 +1,7 @@
 /* Intel ICH AC'97. Каждая карта — /dev/sound/ac97_N.
  * Кодек читает PCM из кольца из 32 буферов (BDL) сам: CIV — играющий, LVI — последний
  * разрешённый. Прерывания не используются, sound_tick() опрашивает CIV.
- * Ядро identity-mapped на первые 4 ГиБ, поэтому адрес из кучи годится для DMA. */
+ * DMA-буферы — из зоны DMA32, адреса — через dma_to_phys(). */
 #include "ac97.h"
 #include "ac97_fpu.h"
 #include "drivers/sound/sound.h"
@@ -9,7 +9,7 @@
 #include "drivers/serial/serial.h"
 #include "lib/graphics/formatting/formatting.h"
 #include "lib/string/string.h"
-#include "mm/malloc/malloc.h"
+#include "mm/dma/dma.h"
 #include <asm/fpu.h>
 #include <asm/io.h>
 #include <stdarg.h>
@@ -47,6 +47,9 @@ typedef struct
     bool vra;
     uint32_t rate;
 
+    dma_buf_t bdl_dma; /* BDL в DMA32 */
+    dma_buf_t ring_dma; /* кольцо PCM в DMA32 */
+
     ac97_bd_t *bdl;
     uint8_t *ring;
 
@@ -74,7 +77,7 @@ static ac97_card_t g_cards[AC97_MAX_CARDS];
 static int16_t g_sin[256];
 
 /* Записи в BDL должны стать видны до записи в порт */
-#define dma_barrier() __asm__ volatile("" ::: "memory")
+#define dma_barrier() dma_wmb()
 
 static void ac97_log(const char *fmt, ...)
 {
@@ -176,7 +179,7 @@ static bool po_start(const ac97_card_t *c, uint32_t lvi)
         return false;
 
     dma_barrier();
-    io_write32(po(c, AC97_PO_BDBAR), (uint32_t)(uintptr_t)c->bdl);
+    io_write32(po(c, AC97_PO_BDBAR), (uint32_t)dma_to_phys(c->bdl));
     io_write8(po(c, AC97_PO_LVI), (uint8_t)(lvi & (RING - 1)));
     io_write16(po(c, AC97_PO_SR), AC97_SR_LVBCI | AC97_SR_BCIS | AC97_SR_FIFOE);
     io_write8(po(c, AC97_PO_CR), AC97_CR_RPBM);
@@ -193,7 +196,7 @@ static bool po_start(const ac97_card_t *c, uint32_t lvi)
 
 static void bd_set(ac97_card_t *c, uint32_t slot, const void *buf, uint32_t frames)
 {
-    c->bdl[slot].addr = (uint32_t)(uintptr_t)buf;
+    c->bdl[slot].addr = (uint32_t)dma_to_phys(buf);
     c->bdl[slot].samples = (uint16_t)(frames * 2);
     c->bdl[slot].flags = 0;
 }
@@ -573,13 +576,22 @@ static bool card_init(ac97_card_t *c, const pci_device_t *dev)
     c->nam = (uint16_t)dev->bar_addr[0];
     c->nabm = (uint16_t)dev->bar_addr[1];
 
-    /* DMA-память должна быть ниже 4 ГиБ */
-    c->bdl = (ac97_bd_t *)malloc_pages(1);
-    c->ring = (uint8_t *)malloc_pages(RING_BYTES / HEAP_PAGE_SIZE);
+    /* DMA-память из зоны DMA32 */
+    c->bdl_dma = dma_alloc((size_t)PMM_PAGE_SIZE, (size_t)PMM_PAGE_SIZE, 0);
+    c->ring_dma = dma_alloc(RING_BYTES, (size_t)PMM_PAGE_SIZE, 0);
 
-    bool ok = c->bdl && c->ring &&
-              (uint64_t)(uintptr_t)c->bdl + HEAP_PAGE_SIZE <= 0x100000000ULL &&
-              (uint64_t)(uintptr_t)c->ring + RING_BYTES <= 0x100000000ULL;
+    c->bdl = (ac97_bd_t *)c->bdl_dma.virt;
+    c->ring = c->ring_dma.virt;
+
+    bool ok = c->bdl && c->ring;
+    if (ok)
+    {
+        /* оба буфера должны быть ниже 4 ГиБ */
+        if (!dma_addr_ok_32(c->bdl_dma.phys, c->bdl_dma.size) ||
+            !dma_addr_ok_32(c->ring_dma.phys, c->ring_dma.size))
+            ok = false;
+    }
+
     if (ok)
     {
         pci_enable_device(dev, true, false, true);
@@ -588,10 +600,10 @@ static bool card_init(ac97_card_t *c, const pci_device_t *dev)
 
     if (!ok)
     {
-        if (c->bdl)
-            free(c->bdl);
-        if (c->ring)
-            free(c->ring);
+        dma_free(&c->bdl_dma);
+        dma_free(&c->ring_dma);
+        c->bdl = NULL;
+        c->ring = NULL;
     }
     return ok;
 }
@@ -619,8 +631,10 @@ static void ac97_probe(void)
         kformat(c->name, sizeof(c->name), "ac97_%u", cards);
         if (!sound_add_device(c->name, &ac97_ops, c))
         {
-            free(c->bdl);
-            free(c->ring);
+            dma_free(&c->bdl_dma);
+            dma_free(&c->ring_dma);
+            c->bdl = NULL;
+            c->ring = NULL;
             break;
         }
 

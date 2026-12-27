@@ -14,7 +14,7 @@
 
 /* Состояние драйвера глобальное (nodes[], кэш FAT, g_partition_lba) и принадлежит
  * fsd: локов нет, публичные fs_* зовутся только из fs_call() (или до старта fsd).
- * fs_sync() делегирует сам, fs_release() атомарен. */
+ * fs_sync() делегирует сам, fs_release_claim() атомарен. */
 #define FS_ENTER()                                     \
     do                                                 \
     {                                                  \
@@ -151,8 +151,7 @@ typedef struct
     uint16_t dir_slot;           // номер 32-байтной записи внутри каталога родителя
     uint16_t start_cluster;      // первый кластер данных/содержимого; 0 = не выделен (для корня — всегда 0)
     uint32_t size;
-    _Atomic int writer_pid; // FS_NO_WRITER или pid задачи, редактирующей файл
-    uint8_t writers;        // сколько дескрипторов writer_pid держат файл открытым на запись
+    _Atomic uint64_t writer_token; // FS_NO_WRITER или токен writer-описания
 } fs_node_t;
 
 static fs_node_t nodes[FS_MAX_ENTRIES];
@@ -855,7 +854,7 @@ static int node_evict(int16_t keep)
         int i = hand;
         hand = hand + 1 < FS_MAX_ENTRIES ? hand + 1 : ENTRY_START_IDX;
         if (i < ENTRY_START_IDX || !nodes[i].used || i == keep || has_child[i] ||
-            nodes[i].writer_pid != FS_NO_WRITER)
+            atomic_load_explicit(&nodes[i].writer_token, memory_order_relaxed) != FS_NO_WRITER)
             continue;
         nodes[i].used = 0;
         node_gen[i] = (node_gen[i] + 1) & 0x7FFF;
@@ -886,7 +885,7 @@ static int find_or_alloc_node(int16_t parent, uint16_t parent_dir_cluster, uint1
     if (i >= 0)
     {
         node_gen[i] = (node_gen[i] + 1) & 0x7FFF;
-        nodes[i].writer_pid = FS_NO_WRITER;
+        atomic_store_explicit(&nodes[i].writer_token, FS_NO_WRITER, memory_order_relaxed);
         nodes[i].used = 1;
         nodes[i].is_dir = is_dir;
         nodes[i].parent = parent;
@@ -901,23 +900,37 @@ static int find_or_alloc_node(int16_t parent, uint16_t parent_dir_cluster, uint1
 
 /* ===================== Кто редактирует файл ===================== */
 
-static int node_busy(int idx)
+static uint64_t node_writer(int idx)
 {
-    int owner = nodes[idx].writer_pid;
-    return owner != FS_NO_WRITER && owner != fsd_caller_pid();
+    return atomic_load_explicit(&nodes[idx].writer_token, memory_order_acquire);
 }
 
-/* Занять файл за текущей задачей до её завершения. Ядро (pid 0) не занимает. */
-static int node_claim(int idx)
+static int node_busy(int idx)
+{
+    return node_writer(idx) != FS_NO_WRITER;
+}
+
+/* Запись разрешена владельцу claim (token); token == 0 — внутренний вызов ФС без проверки claim. */
+static int node_write_allowed(int idx, uint64_t token)
+{
+    if (!token)
+        return 1;
+    return node_writer(idx) == token;
+}
+
+/* Занять файл за writer-описанием (token); token == 0 — разовая проверка. */
+static int node_claim(int idx, uint64_t token)
 {
     if (nodes[idx].is_dir)
         return FS_ERR_INVALID_ARG;
-    if (node_busy(idx))
-        return FS_ERR_BUSY;
 
-    int pid = fsd_caller_pid();
-    if (pid > 0)
-        nodes[idx].writer_pid = pid;
+    if (!token)
+        return node_busy(idx) ? FS_ERR_BUSY : FS_OK;
+
+    uint64_t expected = FS_NO_WRITER;
+    if (!atomic_compare_exchange_strong_explicit(&nodes[idx].writer_token, &expected, token,
+                                                 memory_order_acq_rel, memory_order_relaxed))
+        return FS_ERR_BUSY;
     return FS_OK;
 }
 
@@ -928,7 +941,7 @@ static int claim_by_cluster(uint16_t first_cluster)
         return FS_ERR_INVALID_ARG;
     for (int i = ENTRY_START_IDX; i < FS_MAX_ENTRIES; ++i)
         if (nodes[i].used && !nodes[i].is_dir && nodes[i].start_cluster == first_cluster)
-            return node_claim(i);
+            return node_claim(i, 0); /* разовая проверка, без постоянного claim */
     return FS_ERR_INVALID_ARG;
 }
 
@@ -1819,12 +1832,14 @@ static int __fs_write_file_in_dir(const char *name, const char *ext, int parent,
             return cidx;
         }
         idx = cidx;
-        node_claim(idx); /* новый файл ещё никем не занят */
+        /* новый файл ещё никем не занят: разовая проверка без claim */
+        if (node_busy(idx))
+            return FS_ERR_BUSY;
         nodes[idx].start_cluster = cluster;
     }
     else
     {
-        int busy = node_claim(idx);
+        int busy = node_claim(idx, 0);
         if (busy != FS_OK)
             return busy; /* до любых изменений на диске */
 
@@ -2146,7 +2161,7 @@ static long __fs_read_at(int idx, uint32_t off, void *buf, size_t n)
     return rc != FS_OK ? rc : (long)n;
 }
 
-static long __fs_write_at(int idx, uint32_t off, const void *buf, size_t n)
+static long __fs_write_at(int idx, uint32_t off, const void *buf, size_t n, uint64_t token)
 {
     if (!is_file(idx))
         return FS_ERR_NOT_FOUND;
@@ -2154,6 +2169,8 @@ static long __fs_write_at(int idx, uint32_t off, const void *buf, size_t n)
         return FS_ERR_INVALID_ARG;
     if (!n)
         return 0;
+    if (!node_write_allowed(idx, token))
+        return FS_ERR_BUSY;
 
     uint64_t limit = (uint64_t)g_count_of_clusters * g_bytes_per_cluster;
     if (off > limit || n > limit - off || off + (uint64_t)n > UINT32_MAX)
@@ -2179,34 +2196,34 @@ static long __fs_write_at(int idx, uint32_t off, const void *buf, size_t n)
     return rc != FS_OK ? rc : (long)n;
 }
 
-static int __fs_truncate(int idx)
+static int __fs_truncate(int idx, uint64_t token)
 {
     if (!is_file(idx))
         return FS_ERR_NOT_FOUND;
+    if (!node_write_allowed(idx, token))
+        return FS_ERR_BUSY;
 
     nodes[idx].size = 0;
     int rc = chain_resize(idx, 0);
     return rc != FS_OK ? rc : node_commit(idx);
 }
 
-/* Занять файл на запись; повторное открытие той же задачей увеличивает счётчик */
-static int __fs_claim(int idx)
+static int __fs_claim(int idx, uint64_t token)
 {
     if (!is_file(idx))
         return FS_ERR_NOT_FOUND;
-
-    int mine = nodes[idx].writer_pid == fsd_caller_pid();
-    int rc = node_claim(idx);
-    if (rc == FS_OK)
-        nodes[idx].writers = mine ? nodes[idx].writers + 1 : 1;
-    return rc;
+    if (!token)
+        return FS_ERR_INVALID_ARG;
+    return node_claim(idx, token);
 }
 
-/* Снять одно занятие; файл свободен после последнего */
-static void __fs_unclaim(int idx)
+static void __fs_unclaim(int idx, uint64_t token)
 {
-    if (is_file(idx) && nodes[idx].writer_pid == fsd_caller_pid() && --nodes[idx].writers == 0)
-        nodes[idx].writer_pid = FS_NO_WRITER;
+    if (!is_file(idx) || !token)
+        return;
+    uint64_t expected = token;
+    atomic_compare_exchange_strong_explicit(&nodes[idx].writer_token, &expected, FS_NO_WRITER,
+                                            memory_order_acq_rel, memory_order_relaxed);
 }
 
 /* Следующая запись каталога с позиции *slot: 1 — есть, 0 — конец.
@@ -2236,13 +2253,16 @@ static int __fs_readdir(int dir, uint32_t *slot, fs_entry_t *out)
     return rc < 0 ? FS_ERR_DISK_IO : 0;
 }
 
-void fs_release(int pid)
+void fs_release_claim(uint64_t token)
 {
-    /* CAS: слот могли переиспользовать и занять заново, пока мы идём по таблице */
+    if (!token)
+        return;
+    /* CAS: слот могли переиспользовать; токен уникален для живого описания. */
     for (int i = ENTRY_START_IDX; i < FS_MAX_ENTRIES; ++i)
     {
-        int owner = pid;
-        atomic_compare_exchange_strong(&nodes[i].writer_pid, &owner, FS_NO_WRITER);
+        uint64_t owner = token;
+        atomic_compare_exchange_strong_explicit(&nodes[i].writer_token, &owner, FS_NO_WRITER,
+                                                memory_order_acq_rel, memory_order_relaxed);
     }
 }
 
@@ -2371,28 +2391,28 @@ long fs_read_at(int id, uint32_t off, void *buf, size_t n)
     return __fs_read_at(to_idx(id), off, buf, n);
 }
 
-long fs_write_at(int id, uint32_t off, const void *buf, size_t n)
+long fs_write_at(int id, uint32_t off, const void *buf, size_t n, uint64_t token)
 {
     FS_ENTER();
-    return __fs_write_at(to_idx(id), off, buf, n);
+    return __fs_write_at(to_idx(id), off, buf, n, token);
 }
 
-int fs_truncate(int id)
+int fs_truncate(int id, uint64_t token)
 {
     FS_ENTER();
-    return __fs_truncate(to_idx(id));
+    return __fs_truncate(to_idx(id), token);
 }
 
-int fs_claim(int id)
+int fs_claim(int id, uint64_t token)
 {
     FS_ENTER();
-    return __fs_claim(to_idx(id));
+    return __fs_claim(to_idx(id), token);
 }
 
-void fs_unclaim(int id)
+void fs_unclaim(int id, uint64_t token)
 {
     FS_ENTER();
-    __fs_unclaim(to_idx(id));
+    __fs_unclaim(to_idx(id), token);
 }
 
 int fs_readdir(int dir_id, uint32_t *slot, fs_entry_t *out)

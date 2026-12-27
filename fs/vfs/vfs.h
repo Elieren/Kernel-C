@@ -11,7 +11,7 @@
 struct vfs_ops;
 struct task;
 
-/* Открытый дескриптор; в куче ничего не держит, освобождается вместе с fds[] задачи */
+/* Описание открытого файла: разделяется через fds[] (fork), refs; закрывается при последней ссылке. */
 typedef struct vfs_file
 {
     const struct vfs_ops *ops; /* NULL — слот свободен */
@@ -25,11 +25,11 @@ typedef struct vfs_file
     uint8_t has_xy;
     uint32_t pcm_format; /* /dev/sound: формат PCM для write(), 0 — режим тонов */
     uint32_t pcm_epoch;  /* /dev/sound: метка потока из sound_pcm_open() */
+    int refs; /* число ссылок из fds[] (атомарно) */
 } vfs_file_t;
 
 /* Операции backend'а, отсутствующая — NULL; path — путь внутри точки монтирования ("" — её корень).
- * close() зовёт только vfs_close(), при гибели задачи он не вызывается (занятия снимает fs_release()),
- * поэтому дескриптор не должен владеть ничем, что надо освобождать или сбрасывать на диск. */
+ * close() вызывается при последней ссылке (в т.ч. под g_sched_lock), не спит; указатели — адреса ядра. */
 typedef struct vfs_ops
 {
     int (*open)(vfs_file_t *f, const char *path, int flags);
@@ -49,7 +49,7 @@ typedef struct vfs_ops
 extern const vfs_ops_t fatfs_ops; /* fs/vfs/fatfs.c */
 extern const vfs_ops_t devfs_ops; /* fs/devfs/devfs.c */
 
-/* Работают с cwd и дескрипторами текущей задачи */
+/* Работают с cwd и дескрипторами текущей задачи; указатели — адреса ядра. */
 int vfs_open(const char *path, int flags);
 int vfs_close(int fd);
 long vfs_read(int fd, void *buf, size_t size);
@@ -69,7 +69,16 @@ void *vfs_load(const char *path, size_t *size);
 /* base + path без ".", ".." и лишних "/"; разбор строковый, поэтому ".." работает через /dev */
 int vfs_path_join(const char *base, const char *path, char out[VFS_PATH_MAX]);
 
-/* fd 0/1/2 новой задачи -> /dev/console */
-void vfs_init_stdio(struct task *t);
+/* Ссылки на описание (для fork/close/exit). */
+void vfs_file_ref(vfs_file_t *f);
+void vfs_file_put(vfs_file_t *f);
+
+/* fd 0/1/2 -> /dev/console (vfs_stdio_alloc/install/init_stdio). */
+int vfs_stdio_alloc(vfs_file_t *out[3]);
+void vfs_stdio_install(struct task *t, vfs_file_t *out[3]);
+int vfs_init_stdio(struct task *t);
+
+/* Закрыть все fds задачи; не спит, безопасно под g_sched_lock. */
+void vfs_close_all(struct task *t);
 
 #endif

@@ -8,6 +8,7 @@
 // защищены g_sched_lock.
 #include "multitask.h"
 #include "mm/malloc/malloc.h"
+#include "mm/vmalloc/vmalloc.h"
 #include "lib/string/string.h"
 #include "lib/sync/spinlock/spinlock.h"
 #include "kernel/syscall/syscall.h"
@@ -16,13 +17,13 @@
 #include <stddef.h>
 #include <asm/tss.h>
 #include <asm/smp.h>
+#include <asm/exception.h>
 #include "kernel/panic/panic.h"
 #include <asm/cpu.h>
 #include "mm/paging/paging.h"
+#include "mm/mmap.h"          /* mm_vma_snapshot */
 #include "drivers/serial/serial.h"
-
-extern char _heap_start;
-extern char _heap_end;
+#include "kernel/loader/elf_loader.h"           /* task_exec_elf */
 
 #include <asm/smp.h>
 #define SMP_TASK_CPUS SMP_MAX_CPUS
@@ -55,6 +56,107 @@ static task_t init_task;
 
 /* Список зомби для отложенной очистки */
 static task_t *zombie_list = NULL;
+
+/* Статусы выхода детей для wait(); запись живёт до wait()/exit родителя, все поля под g_sched_lock. */
+struct task_wait_entry
+{
+    struct task_wait_entry *next; /* список wait_head родителя */
+    int pid;
+    int code;
+    int done;
+    int refs;
+};
+typedef struct task_wait_entry wait_entry_t;
+
+static void wait_entry_put_locked(wait_entry_t *e)
+{
+    if (!e)
+        return;
+    if (--e->refs <= 0)
+        free(e);
+}
+
+/* Создать запись ребёнка и привязать к родителю. 1 — успех. */
+static int wait_entry_attach_locked(task_t *child, task_t *parent)
+{
+    if (!child || !parent || parent->pid <= 0)
+        return 1; /* у init/ядровых нет пользовательского wait() */
+
+    wait_entry_t *e = (wait_entry_t *)malloc(sizeof(*e));
+    if (!e)
+        return 0;
+
+    e->next = parent->wait_head;
+    e->pid = child->pid;
+    e->code = 0;
+    e->done = 0;
+    e->refs = 2; /* список родителя + child->wait_self */
+    parent->wait_head = e;
+    child->wait_self = e;
+    return 1;
+}
+
+static void wait_complete_locked(task_t *t)
+{
+    if (!t || !t->wait_self)
+        return;
+    if (!t->wait_self->done)
+    {
+        t->wait_self->code = t->exit_code;
+        t->wait_self->done = 1;
+    }
+}
+
+/* Освободить ссылки задачи на записи wait (под g_sched_lock, перед free). */
+static void wait_cleanup_task_locked(task_t *t)
+{
+    if (!t)
+        return;
+
+    wait_entry_t *self = t->wait_self;
+    t->wait_self = NULL;
+    wait_entry_put_locked(self);
+
+    wait_entry_t *e = t->wait_head;
+    t->wait_head = NULL;
+    while (e)
+    {
+        wait_entry_t *next = e->next;
+        e->next = NULL;
+        wait_entry_put_locked(e);
+        e = next;
+    }
+}
+
+/* Найти запись ребёнка pid в списке родителя (под g_sched_lock). */
+static wait_entry_t *wait_find_locked(task_t *parent, int pid)
+{
+    for (wait_entry_t *e = parent ? parent->wait_head : NULL; e; e = e->next)
+        if (e->pid == pid)
+            return e;
+    return NULL;
+}
+
+/* Забрать готовый код (одноразово), удалив запись из списка родителя; под g_sched_lock. */
+static int wait_take_exit_locked(task_t *parent, int pid, int *code)
+{
+    wait_entry_t **pp = parent ? &parent->wait_head : NULL;
+    while (pp && *pp)
+    {
+        wait_entry_t *e = *pp;
+        if (e->pid == pid && e->done)
+        {
+            *pp = e->next;
+            e->next = NULL;
+            if (code)
+                *code = e->code;
+            wait_entry_put_locked(e); /* отпустить ссылку списка родителя */
+            return 1;
+        }
+        pp = &e->next;
+    }
+    return 0;
+}
 
 char *strdup(const char *s)
 {
@@ -99,7 +201,7 @@ void scheduler_init(void)
     init_task.kstack = NULL;
     init_task.kstack_size = 0;
     init_task.next = &init_task;
-    init_task.page_table = NULL;
+    init_task.mm = NULL;   /* kernel-поток: таблицы ядра */
     init_task.cpu = 0;
 
     task_ring = &init_task;
@@ -131,8 +233,9 @@ static void ring_insert(task_t *t)
     task_ring = t;
 }
 
-/* Создаёт kernel-thread */
-task_t *task_create(void (*entry)(void), size_t stack_size, const char *name)
+/* Создаёт kernel-thread; служебные флаги ставятся до публикации в кольце. */
+task_t *task_create_ex(void (*entry)(void), size_t stack_size, const char *name,
+                       uint8_t background, uint8_t unkillable)
 {
     unsigned long flags = spin_lock_irqsave(&g_sched_lock);
 
@@ -152,7 +255,8 @@ task_t *task_create(void (*entry)(void), size_t stack_size, const char *name)
         panic("TASK_ALLOCATION_FAILED", false, false);
     }
 
-    void *kstack = malloc(stack_size);
+    /* Стек ядра: vmalloc_guarded, kstack — начало области. */
+    void *kstack = vmalloc_guarded(stack_size);
     if (!kstack)
     {
         free(t);
@@ -166,13 +270,16 @@ task_t *task_create(void (*entry)(void), size_t stack_size, const char *name)
     t->state = TASK_READY;
     t->kstack = kstack;
     t->kstack_size = stack_size;
+    t->kstack_guarded = 1;
     t->exit_code = 0;
     t->next = NULL;
     t->name = strdup(name);
-    t->page_table = NULL;
+    t->mm = NULL;          /* kernel-поток: живёт в таблицах ядра */
     t->cpu = -1;
+    t->background = background;
+    t->unkillable = unkillable;
 
-    void *kstack_top = (char *)kstack + stack_size;
+    void *kstack_top = (char *)task_kstack_top(t);
     t->regs = prepare_initial_stack(entry,
                                     kstack_top,
                                     kstack_top, /* kernel uses kstack */
@@ -183,6 +290,11 @@ task_t *task_create(void (*entry)(void), size_t stack_size, const char *name)
     ring_insert(t);
     spin_unlock_irqrestore(&g_sched_lock, flags);
     return t;
+}
+
+task_t *task_create(void (*entry)(void), size_t stack_size, const char *name)
+{
+    return task_create_ex(entry, stack_size, name, 0, 0);
 }
 
 /* background-задача получает каждый N-й выбор, пока есть другая работа */
@@ -376,7 +488,7 @@ void schedule_from_isr(uint64_t *regs, uint64_t **out_regs_ptr)
         if (cur->state == TASK_RUNNING || cur->state == TASK_READY)
             cur->state = TASK_RUNNING;
         *out_regs_ptr = cur->regs;
-        update_kernel_stack((uint64_t)cur->kstack + cur->kstack_size);
+        update_kernel_stack(task_kstack_top(cur));
         spin_unlock_irqrestore(&g_sched_lock, flags);
         return;
     }
@@ -386,8 +498,8 @@ void schedule_from_isr(uint64_t *regs, uint64_t **out_regs_ptr)
         *out_regs_ptr = cur->regs;
         cur->state = TASK_RUNNING;
         cur->cpu = (int)cpu;
-        update_kernel_stack((uint64_t)cur->kstack + cur->kstack_size);
-        paging_switch(cur->page_table);
+        update_kernel_stack(task_kstack_top(cur));
+        mm_switch(cur->mm);
         spin_unlock_irqrestore(&g_sched_lock, flags);
         return;
     }
@@ -397,10 +509,13 @@ void schedule_from_isr(uint64_t *regs, uint64_t **out_regs_ptr)
     {
         uint64_t cs = next->regs ? next->regs[18] : 0;
         uint64_t rip = next->regs ? next->regs[17] : 0;
+        uint64_t ursp = next->regs ? next->regs[20] : 0;
         /* ядро и user-образы лежат выше 1 MiB; RIP ниже — мусор (iretq уйдёт на 0x3) */
         int bad_rip = (rip < 0x100000ULL);
-        int bad_frame = (!next->regs) || (cs != 0x08 && cs != 0x1B) || bad_rip;
-        int user_no_pt = ((cs & 3) == 3) && !next->page_table;
+        int bad_user_rsp = ((cs & 3) == 3) && !user_rsp_ok(ursp);
+        int bad_frame = (!next->regs) || (cs != 0x08 && cs != 0x1B) || bad_rip ||
+                        bad_user_rsp;
+        int user_no_pt = ((cs & 3) == 3) && !task_pml4(next);
         if (bad_frame || user_no_pt)
         {
             /* задачу с битым кадром нельзя запускать: помечаем зомби, её освободит
@@ -441,9 +556,18 @@ void schedule_from_isr(uint64_t *regs, uint64_t **out_regs_ptr)
     next->state = TASK_RUNNING;
     next->cpu = (int)cpu;
     *out_regs_ptr = next->regs;
-    update_kernel_stack((uint64_t)next->kstack + next->kstack_size);
+    update_kernel_stack(task_kstack_top(next));
 
-    paging_switch(next->page_table);
+    /* deactivate -> switch -> activate под g_sched_lock. */
+    int mm_changed = (cur->mm != next->mm);
+
+    if (mm_changed)
+        mm_deactivate(cur->mm);
+
+    mm_switch(next->mm);
+
+    if (mm_changed)
+        mm_activate(next->mm);
     fpu_restore(next->fpu_state);
 
     spin_unlock_irqrestore(&g_sched_lock, flags);
@@ -545,6 +669,9 @@ static void add_to_zombie_list(task_t *t)
 
     t->znext = zombie_list;
     zombie_list = t;
+
+    /* Код выхода — в запись wait() в единственной точке. */
+    wait_complete_locked(t);
 }
 
 static int unlink_from_ring(task_t *t)
@@ -589,39 +716,18 @@ static void free_task_resources(task_t *t)
     if (!t || t == &init_task)
         return;
 
-    fs_release(t->pid); /* удаление зомби: в том числе убитой или упавшей задачи */
+    wait_cleanup_task_locked(t);
 
-    /* Блоки кучи, выданные задаче SYSCALL_MALLOC и не освобождённые ею:
-       без этого они утекают из кучи ядра навсегда.
-       Заголовок блока лежит на user-странице и мог быть испорчен задачей —
-       освобождаем только блок, чей заголовок цел и размер совпадает с записанным
-       при выдаче; иначе пропускаем. */
-    for (int i = 0; i < USER_ALLOC_MAX; i++)
-    {
-        user_alloc_t *ua = &t->user_allocs[i];
-        if (!ua->ptr)
-            continue;
-        if (malloc_checked_size(ua->ptr) == ua->size)
-            free(ua->ptr);
-        ua->ptr = NULL;
-        ua->size = 0;
-    }
+
+    vfs_close_all(t);
 
     if (t->kstack)
         free(t->kstack);
 
-    if (t->user_mem)
+    if (t->io_buf)
     {
-        free(t->user_mem);
-        t->user_mem = NULL;
-        t->user_mem_size = 0;
-    }
-
-    if (t->user_stack)
-    {
-        free(t->user_stack);
-        t->user_stack = NULL;
-        t->user_stack_size = 0;
+        free(t->io_buf);
+        t->io_buf = NULL;
     }
 
     if (t->name)
@@ -630,10 +736,11 @@ static void free_task_resources(task_t *t)
         t->name = NULL;
     }
 
-    if (t->page_table)
+    /* mm_unref может взять mm_lock/pmm/tlb под g_sched_lock. */
+    if (t->mm)
     {
-        paging_destroy_user_task(t->page_table);
-        t->page_table = NULL;
+        mm_unref(t->mm);
+        t->mm = NULL;
     }
 
     free(t);
@@ -671,6 +778,17 @@ void reap_zombies(void)
     spin_unlock_irqrestore(&g_sched_lock, flags);
 }
 
+/* bounce-буфер файлового I/O задачи (лениво, 64 КиБ). */
+void *task_io_buf(void)
+{
+    task_t *cur = get_current_task();
+    if (!cur)
+        return NULL;
+    if (!cur->io_buf)
+        cur->io_buf = vmalloc(TASK_IO_BUF_SIZE); /* 64 КиБ из vmalloc */
+    return cur->io_buf;
+}
+
 int task_list(task_info_t *buf, size_t max)
 {
     unsigned long flags = spin_lock_irqsave(&g_sched_lock);
@@ -703,6 +821,103 @@ int task_list(task_info_t *buf, size_t max)
 
     spin_unlock_irqrestore(&g_sched_lock, flags);
     return count;
+}
+
+int task_proc_list(proc_info_t *buf, size_t max)
+{
+    unsigned long flags = spin_lock_irqsave(&g_sched_lock);
+    if (!task_ring)
+    {
+        spin_unlock_irqrestore(&g_sched_lock, flags);
+        return 0;
+    }
+
+    int count = 0;
+    task_t *it = task_ring->next;
+    do
+    {
+        if (count >= (int)max)
+            break;
+
+        buf[count].pid = (uint32_t)it->pid;
+        buf[count].vsz = 0;
+        buf[count].rss = 0;
+        buf[count].vma_count = 0;
+        buf[count].pad = 0;
+
+        if (it->name)
+            strncpy(buf[count].name, it->name, 15);
+        else
+            buf[count].name[0] = '\0';
+        buf[count].name[15] = '\0';
+
+        mm_t *mm = it->mm;
+        if (mm)
+        {
+            mm_lock();
+            buf[count].vsz = mm->vsz_bytes;
+            buf[count].rss = mm->rss_pages << 12;
+            buf[count].vma_count = mm->nr_vma;
+            mm_unlock();
+        }
+
+        count++;
+        it = it->next;
+    } while (it != task_ring->next);
+
+    spin_unlock_irqrestore(&g_sched_lock, flags);
+    return count;
+}
+
+static int current_task_may_control(const task_t *target);
+
+/* Снимок VMA процесса pid (0 — текущего). Возврат: n или -1. */
+int task_vma_snapshot(int pid, vma_info_t *buf, size_t max)
+{
+    if (!buf || max == 0)
+        return -1;
+
+    if (pid == 0)
+        return mm_vma_snapshot(task_mm(get_current_task()), buf, max);
+
+    unsigned long flags = spin_lock_irqsave(&g_sched_lock);
+    if (!task_ring)
+    {
+        spin_unlock_irqrestore(&g_sched_lock, flags);
+        return -1;
+    }
+
+    mm_t *mm = NULL;
+    task_t *it = task_ring->next;
+    do
+    {
+        if (it->pid == pid)
+        {
+            if (current_task_may_control(it))
+                mm = it->mm;
+            break;
+        }
+        it = it->next;
+    } while (it != task_ring->next);
+
+    int rc = mm ? mm_vma_snapshot(mm, buf, max) : -1;
+    spin_unlock_irqrestore(&g_sched_lock, flags);
+    return rc;
+}
+
+/* Текущая задача вправе управлять только собой и своими детьми. */
+static int current_task_may_control(const task_t *target)
+{
+    task_t *cur = get_current_task();
+    if (!cur || !target)
+        return 0;
+    if (target == cur)
+        return 1;
+    if (target->ppid != cur->pid)
+        return 0;
+    if (target->mm == NULL)
+        return 0;                  /* kernel-потоки не пользовательские */
+    return 1;
 }
 
 int task_stop(int pid)
@@ -746,7 +961,9 @@ int task_stop(int pid)
     if (found == get_current_task())
     {
         found->state = TASK_ZOMBIE;
+        found->exit_code = -2;
         add_to_zombie_list(found);
+        vfs_close_all(found);
         unlink_from_ring(found);
         spin_unlock_irqrestore(&g_sched_lock, flags);
         for (;;)
@@ -754,6 +971,14 @@ int task_stop(int pid)
             local_irq_enable();
             halt();
         }
+    }
+
+    /* Чужие задачи и kernel-потоки не останавливаем: только свои дети
+       (и init pid 0 — для своих). */
+    if (!current_task_may_control(found))
+    {
+        spin_unlock_irqrestore(&g_sched_lock, flags);
+        return -1;
     }
 
     /* Зомби уже стоит в zombie_list — его освободит reap_zombies().
@@ -786,8 +1011,10 @@ int task_stop(int pid)
     }
 
     unlink_from_ring(found);
-    spin_unlock_irqrestore(&g_sched_lock, flags);
+    found->exit_code = -2;
+    wait_complete_locked(found); /* мимо zombie_list: отмечаем сами */
     free_task_resources(found);
+    spin_unlock_irqrestore(&g_sched_lock, flags);
     return 0;
 }
 
@@ -803,7 +1030,7 @@ void task_exit(int exit_code)
         return;
     }
 
-    fs_release(cur->pid); /* штатное завершение: освобождаем сразу */
+    vfs_close_all(cur); /* закрыть fds сразу; последняя ссылка снимет claim */
     cur->exit_code = exit_code;
     cur->state = TASK_ZOMBIE;
     add_to_zombie_list(cur);
@@ -817,44 +1044,53 @@ void task_exit(int exit_code)
     }
 }
 
-uint64_t utask_create(void (*entry)(void),
-                      size_t stack_size,
-                      void *user_mem,
-                      size_t user_mem_size,
-                      int argc,
-                      uintptr_t argv_ptr,
-                      const char *name,
-                      const user_region_t *regions,
-                      size_t nregions)
+/* Создать user-процесс из ELF. Возврат: pid или 0. */
+uint64_t task_exec_elf(const void *file_data, size_t file_size,
+                       char *const *argv, int argc, const char *name)
 {
+    if (!file_data || file_size == 0)
+        return 0;
+
     unsigned long flags = spin_lock_irqsave(&g_sched_lock);
 
-    if (!entry)
-    {
-        spin_unlock_irqrestore(&g_sched_lock, flags);
-        panic("UTASK_CREATE_NULL_ENTRY", false, true);
-    }
-
-    if (!user_mem || user_mem_size == 0)
-    {
-        spin_unlock_irqrestore(&g_sched_lock, flags);
-        panic("UTASK_CREATE_INVALID_MEMORY", false, true);
-    }
-
-    if (stack_size == 0)
-        stack_size = KSTACK_SIZE;
-
-    task_t *t = (task_t *)malloc(sizeof(task_t));
-    if (!t)
+    mm_t *mm = mm_create();
+    if (!mm)
     {
         spin_unlock_irqrestore(&g_sched_lock, flags);
         return 0;
     }
 
-    void *kstack = malloc(stack_size);
+    elf_mm_image_t img;
+    int rc = elf_load_into_mm(mm, file_data, file_size, &img);
+    if (rc != ELF_LOAD_OK)
+    {
+        mm_unref(mm);
+        spin_unlock_irqrestore(&g_sched_lock, flags);
+        return 0;
+    }
+
+    elf_stack_t stk;
+    rc = elf_load_stack(mm, argv, argc, &stk);
+    if (rc != ELF_LOAD_OK)
+    {
+        mm_unref(mm);
+        spin_unlock_irqrestore(&g_sched_lock, flags);
+        return 0;
+    }
+
+    task_t *t = (task_t *)malloc(sizeof(task_t));
+    if (!t)
+    {
+        mm_unref(mm);
+        spin_unlock_irqrestore(&g_sched_lock, flags);
+        return 0;
+    }
+
+    void *kstack = vmalloc_guarded(KSTACK_SIZE);   /* guard снизу */
     if (!kstack)
     {
         free(t);
+        mm_unref(mm);
         spin_unlock_irqrestore(&g_sched_lock, flags);
         return 0;
     }
@@ -864,81 +1100,257 @@ uint64_t utask_create(void (*entry)(void),
     t->pid = next_pid++;
     t->state = TASK_READY;
     t->kstack = kstack;
-    t->kstack_size = stack_size;
-    t->user_mem = user_mem;
-    t->user_mem_size = user_mem_size;
-    t->name = strdup(name);
+    t->kstack_size = KSTACK_SIZE;
+    t->kstack_guarded = 1;
+    t->name = strdup(name ? name : "?");
+    if (!t->name)
+    {
+        free(kstack);
+        free(t);
+        mm_unref(mm);
+        spin_unlock_irqrestore(&g_sched_lock, flags);
+        return 0;
+    }
     t->cpu = -1;
-    t->page_table = paging_create_user_task(user_mem, user_mem_size);
-    if (!t->page_table)
-    {
-        // Не удалось создать таблицы страниц — задачу запускать нельзя.
-        if (t->name)
-            free(t->name);
-        free(kstack);
-        free(t);
-        spin_unlock_irqrestore(&g_sched_lock, flags);
-        return 0;
-    }
+    t->mm = mm;
 
-    if (!paging_protect_user_image(t->page_table, user_mem, user_mem_size, regions, nregions))
-    {
-        if (t->name)
-            free(t->name);
-        paging_destroy_user_task(t->page_table);
-        free(kstack);
-        free(t);
-        spin_unlock_irqrestore(&g_sched_lock, flags);
-        return 0;
-    }
+    mm->brk_start = img.brk_start;
+    mm->brk_end = img.brk_start;
+    mm->mmap_base = MMAP_BASE_DEFAULT;
 
-    void *user_stack = malloc_pages((stack_size + (HEAP_PAGE_SIZE - 1)) / HEAP_PAGE_SIZE);
-    if (!user_stack)
-    {
-        if (t->name)
-            free(t->name);
-        paging_destroy_user_task(t->page_table);
-        free(kstack);
-        free(t);
-        spin_unlock_irqrestore(&g_sched_lock, flags);
-        return 0;
-    }
 
-    if (!paging_map_user_region_nx(t->page_table, user_stack, stack_size))
-    {
-        free(user_stack);
-        if (t->name)
-            free(t->name);
-        paging_destroy_user_task(t->page_table);
-        free(kstack);
-        free(t);
-        spin_unlock_irqrestore(&g_sched_lock, flags);
-        return 0;
-    }
-
-    t->user_stack = user_stack;
-    t->user_stack_size = stack_size;
-
-    void *user_stack_top = (char *)user_stack + stack_size;
-    void *kstack_top = (char *)kstack + stack_size;
-
-    /* Передаём user_mode=1 и user_stack_top */
-    t->regs = prepare_initial_stack(entry,
-                                    kstack_top,
-                                    user_stack_top,
-                                    argc,
-                                    argv_ptr,
-                                    1); /* ← User mode! */
+    t->regs = prepare_initial_user_stack(img.entry, (void *)task_kstack_top(t),
+                                         stk.rsp, argc, stk.argv_va);
     t->exit_code = 0;
 
-    /* cwd наследуется от родителя, стандартные потоки — консоль */
-    memcpy(t->cwd, get_current_task()->cwd, sizeof(t->cwd));
-    vfs_init_stdio(t);
+
+    task_t *parent = get_current_task();
+    memcpy(t->cwd, parent->cwd, sizeof(t->cwd));
+    t->ppid = parent->pid;
+    if (vfs_init_stdio(t) != VFS_OK)
+    {
+        free(t->name);
+        free(kstack);
+        free(t);
+        mm_unref(mm);
+        spin_unlock_irqrestore(&g_sched_lock, flags);
+        return 0;
+    }
+    if (!wait_entry_attach_locked(t, parent))
+    {
+        vfs_close_all(t);
+        free(t->name);
+        free(kstack);
+        free(t);
+        mm_unref(mm);
+        spin_unlock_irqrestore(&g_sched_lock, flags);
+        return 0;
+    }
 
     ring_insert(t);
+
+    int pid = t->pid;
     spin_unlock_irqrestore(&g_sched_lock, flags);
 
-    return t->pid;
+    return (uint64_t)pid;
+}
+
+
+
+long task_fork(const uint64_t *gprs, const void *frame)
+{
+    task_t *parent = get_current_task();
+    if (!parent || !parent->mm)
+        return -1;                         /* kernel-поток не форкается */
+
+    mm_lock();
+    mm_t *child_mm = mm_dup(parent->mm);
+    mm_unlock();
+    if (!child_mm)
+        return -1;
+
+    task_t *c = (task_t *)malloc(sizeof(task_t));
+    if (!c)
+    {
+        mm_unref(child_mm);
+        return -1;
+    }
+
+    void *kstack = vmalloc_guarded(KSTACK_SIZE);   /* guard снизу */
+    if (!kstack)
+    {
+        free(c);
+        mm_unref(child_mm);
+        return -1;
+    }
+
+    memset(c, 0, sizeof(*c));
+
+    fpu_save(c->fpu_state);
+    c->state = TASK_READY;
+    c->kstack = kstack;
+    c->kstack_size = KSTACK_SIZE;
+    c->kstack_guarded = 1;
+    c->mm = child_mm;
+    c->cpu = -1;
+    c->name = strdup(parent->name ? parent->name : "fork");
+    if (!c->name)
+    {
+        free(kstack);
+        free(c);
+        mm_unref(child_mm);
+        return -1;
+    }
+
+    memcpy(c->cwd, parent->cwd, sizeof(c->cwd));
+
+    c->regs = prepare_initial_stack_from_frame(gprs, frame,
+                                               (void *)task_kstack_top(c));
+
+
+    unsigned long flags = spin_lock_irqsave(&g_sched_lock);
+    c->pid = next_pid++;
+    c->ppid = parent->pid;
+    for (int fd = 0; fd < VFS_MAX_FDS; fd++)
+    {
+        vfs_file_t *f = parent->fds[fd];
+        if (f)
+        {
+            vfs_file_ref(f);
+            c->fds[fd] = f;
+        }
+    }
+    if (!wait_entry_attach_locked(c, parent))
+    {
+        spin_unlock_irqrestore(&g_sched_lock, flags);
+        vfs_close_all(c); /* ссылки родителя ещё держат описания */
+        free(c->name);
+        free(kstack);
+        free(c);
+        mm_unref(child_mm);
+        return -1;
+    }
+    int pid = c->pid;
+    ring_insert(c);
+    spin_unlock_irqrestore(&g_sched_lock, flags);
+
+    return (long)pid;
+}
+
+/* Жива ли задача pid, созданная не ppid. Вышедшей в кольце уже нет — тогда 0:
+   чужой код выхода не лежит в wait_head() текущей задачи. Один захват лока,
+   поэтому выход своего ребёнка между проверками не теряет статус. */
+static int task_is_foreign(int pid, int ppid)
+{
+    int foreign = 0;
+    unsigned long flags = spin_lock_irqsave(&g_sched_lock);
+
+    if (task_ring)
+    {
+        task_t *it = task_ring->next;
+        do
+        {
+            if (it->pid == pid)
+            {
+                foreign = it->ppid != ppid;
+                break;
+            }
+            it = it->next;
+        } while (it != task_ring->next);
+    }
+
+    spin_unlock_irqrestore(&g_sched_lock, flags);
+    return foreign;
+}
+
+
+long task_wait(int pid, int *code)
+{
+    if (pid <= 0)
+        return -1;
+
+    task_t *cur = get_current_task();
+    if (!cur)
+        return -1;
+    if (task_is_foreign(pid, cur->pid))
+        return -1;                       /* чужую задачу не ждём */
+
+    for (;;)
+    {
+        reap_zombies();                  /* освободить зомби (и его mm) */
+
+        unsigned long flags = spin_lock_irqsave(&g_sched_lock);
+        wait_entry_t *e = wait_find_locked(cur, pid);
+        if (!e)
+        {
+            spin_unlock_irqrestore(&g_sched_lock, flags);
+            return -1;                   /* не наш ребёнок / уже забрали */
+        }
+        if (e->done)
+        {
+            int c = 0;
+            int got = wait_take_exit_locked(cur, pid, &c);
+            spin_unlock_irqrestore(&g_sched_lock, flags);
+            if (!got)
+            {
+                return -1;
+            }
+            if (code)
+                *code = c;
+            return (long)pid;
+        }
+        spin_unlock_irqrestore(&g_sched_lock, flags);
+
+        /* нас убивают (task_stop/Ctrl+C отложен до выхода из syscall'а):
+           не ждать ребёнка, иначе задачу нельзя убить, пока он жив */
+        if (__atomic_load_n(&cur->kctl, __ATOMIC_SEQ_CST) & TASK_KCTL_KILL)
+            return -1;                   /* task_kill_defer_end() завершит */
+        task_wait_irq();                 /* уступить CPU до прерывания */
+    }
+}
+
+
+int task_exec_replace(mm_t *mm_new, uint64_t entry, uint64_t user_rsp,
+                      int argc, uint64_t argv_va,
+                      struct syscall_regs *regs, void *frame)
+{
+    task_t *cur = get_current_task();
+    if (!cur || !mm_new)
+        return -1;
+
+
+    vfs_file_t *new_stdio[3];
+    if (vfs_stdio_alloc(new_stdio) != VFS_OK)
+        return -1;
+
+    mm_t *old = cur->mm;
+
+
+
+    unsigned long flags = spin_lock_irqsave(&g_sched_lock);
+    cur->mm = mm_new;
+    spin_unlock_irqrestore(&g_sched_lock, flags);
+    if (old && old != mm_new)
+        mm_deactivate(old);
+    mm_switch(mm_new);
+    mm_activate(mm_new);
+
+
+    patch_frame_for_exec(frame, entry, user_rsp);
+    if (regs)
+    {
+        regs->rdi = (uint64_t)argc;
+        regs->rsi = argv_va;
+    }
+
+    if (old && old != mm_new)
+        mm_unref(old);
+
+    /* Закрыть файлы старого образа (все слоты, включая 3..15) и открыть
+       stdio заново; последняя ссылка снимает claim атомарно внутри put. */
+    vfs_close_all(cur);
+    vfs_stdio_install(cur, new_stdio); /* cwd сохраняется: exec не меняет cwd */
+    return 0;
 }
 
 int task_is_alive(int pid)
@@ -976,7 +1388,30 @@ int task_is_alive(int pid)
 
 void task_set_foreground(int pid)
 {
-    g_foreground_pid = pid;
+    if (pid <= 0)
+    {
+        g_foreground_pid = 0;
+        return;
+    }
+
+    unsigned long flags = spin_lock_irqsave(&g_sched_lock);
+    if (task_ring)
+    {
+        task_t *it = task_ring->next;
+        do
+        {
+            if (it->pid == pid)
+            {
+                /* Только своя user-задача: нельзя назначить Ctrl+C чужому
+                   процессу или системному kernel-потоку. */
+                if (current_task_may_control(it))
+                    g_foreground_pid = pid;
+                break;
+            }
+            it = it->next;
+        } while (it != task_ring->next);
+    }
+    spin_unlock_irqrestore(&g_sched_lock, flags);
 }
 
 void task_kill_foreground(void)
@@ -992,7 +1427,8 @@ void task_kill_foreground(void)
         task_t *it = task_ring->next;
         do
         {
-            if (it->pid == fpid && it->state != TASK_ZOMBIE)
+            if (it->pid == fpid && it->state != TASK_ZOMBIE &&
+                !it->unkillable && it->mm != NULL)
             {
                 if (!task_claim_kill(it))
                     break; /* завершится на выходе из syscall'а */

@@ -5,6 +5,8 @@
 #include <stdbool.h>
 #include <stdlib.h>
 
+#include "mm/layout.h"
+
 #define LINE_SIZE 16
 #define QWORDS_PER_LINE 2
 
@@ -14,7 +16,7 @@
 #define X86_64_MAX_QWORD_ADDR 0xFFFFFFFFFFFFFFF8
 
 // Диапазон адресов ядра для x86_64
-#define X86_64_KERNEL_MIN_ADDR 0xFFFF800000000000ULL
+#define X86_64_KERNEL_MIN_ADDR DIRECT_MAP_BASE
 #define X86_64_KERNEL_MAX_ADDR 0xFFFFFFFFFFFFF000ULL
 
 // Минимальный валидный адрес для кода
@@ -27,7 +29,7 @@
 
 // Границы адресного пространства x86_64
 #define X86_64_SMALL_VALUE_MAX 0x1000ULL
-#define X86_64_USER_MAX_ADDR 0x00007FFFFFFFFFFFULL
+#define X86_64_USER_MAX_ADDR (USER_TOP - 1ULL)
 
 typedef struct
 {

@@ -5,6 +5,10 @@
 #include <stdint.h>
 
 #include "mm/paging/paging.h"
+#include "mm/mm_struct.h"
+
+/* Загрузчик статических ELF64: PT_LOAD раскладываются по p_vaddr в VMA,
+   стек — сверху user-пространства. */
 
 // Коды результата; ELF_LOAD_OK == 0, ошибки — отрицательные.
 typedef enum
@@ -19,34 +23,41 @@ typedef enum
     ELF_ERR_BAD_TYPE    = -7,  // не ET_EXEC
     ELF_ERR_BAD_PHDR_TAB= -8,  // таблица program-заголовков выходит за файл
     ELF_ERR_NO_LOAD_SEGS= -9,  // нет PT_LOAD-сегментов
-    ELF_ERR_BAD_SEGMENT = -10, // PT_LOAD-сегмент выходит за границы файла
-    ELF_ERR_OVERFLOW    = -11, // переполнение при вычислении размера образа
-    ELF_ERR_NO_MEMORY   = -12, // malloc() вернул NULL
+    ELF_ERR_BAD_SEGMENT = -10, // PT_LOAD-сегмент вне файла/ниже mmap_min_addr
+    ELF_ERR_OVERFLOW    = -11, // переполнение / образ больше ELF_MAX_IMAGE_SIZE
+    ELF_ERR_NO_MEMORY   = -12, // pmm/malloc вернул NULL
     ELF_ERR_BAD_ENTRY   = -13, // e_entry не в исполняемом сегменте
     ELF_ERR_WX_SEGMENT  = -14, // W и X на одном сегменте или странице
+    ELF_ERR_BAD_VMA     = -15, // VMA не вставилась/страница уже замаплена
 } elf_load_status_t;
 
-// Максимум непустых PT_LOAD
-#define ELF_IMAGE_MAX_REGIONS 16
 
-// Результат успешной загрузки.
+#define ELF_MAX_ARGC 64
+
+
+#define ELF_STACK_INIT_PAGES 8u
+
 typedef struct
 {
-    void     *image_base;    // начало буфера (по границе страницы)
-    size_t    image_size;    // полный размер буфера (сегменты + extra_tail)
-    size_t    segments_end;  // смещение хвоста под extra_tail (с границы страницы)
-    uintptr_t entry;         // абсолютный адрес точки входа
-    user_region_t regions[ELF_IMAGE_MAX_REGIONS]; // права сегментов
-    size_t        nregions;
-} elf_image_t;
+    uint64_t entry;      // e_entry (user VA, >= 0x400000)
+    uint64_t brk_start;  // PAGE_ALIGN_UP(max p_vaddr + p_memsz)
+    uint64_t load_min;   // min p_vaddr
+    uint64_t load_max;   // max (p_vaddr + p_memsz)
+} elf_mm_image_t;
 
-// Загружает PT_LOAD-сегменты в новый буфер из целых страниц (malloc_pages).
-// Сегмент или страница с W и X отвергаются: линкуйте сегменты по 4 КиБ.
-// extra_tail_space — резерв после сегментов (argv), в отдельных страницах.
-// При успехе image_base освобождается через free().
-// При ошибке память не выделяется, *out не изменяется.
-int elf_load_image(const void *file_data, size_t file_size,
-                   size_t extra_tail_space, elf_image_t *out);
+
+typedef struct
+{
+    uint64_t rsp;       // начальный RSP (ABI: (sp & ~0xF) - 8)
+    uint64_t argv_va;   // user VA массива argv[] (argv[argc] == NULL)
+    uint64_t stack_lo;  // низ ЗАМАПЛЕННОЙ части стека
+    uint64_t stack_hi;  // вершина стека (USER_TOP)
+} elf_stack_t;
+
+int elf_load_into_mm(mm_t *mm, const void *file_data, size_t file_size,
+                     elf_mm_image_t *out);
+
+int elf_load_stack(mm_t *mm, char *const *argv, int argc, elf_stack_t *out);
 
 // Возвращает строковое описание кода результата.
 const char *elf_load_status_str(int status);

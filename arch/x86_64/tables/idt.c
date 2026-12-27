@@ -103,6 +103,9 @@ void idt_install(void)
     /* Spurious-вектор LAPIC (0xFF) приходит на любое ядро, включая AP, и без
      * шлюза даёт #GP.*/
     idt_set_gate(0xFF, isr_spurious, KERNEL_CODE_SEL, IDT_GATE_INT);
+    /* Spurious IRQ7/IRQ15 после remap PIC (master 0x20..0x27, slave 0x28..0x2F). */
+    idt_set_gate(0x27, isr_spurious, KERNEL_CODE_SEL, IDT_GATE_INT);
+    idt_set_gate(0x2F, isr_spurious, KERNEL_CODE_SEL, IDT_GATE_INT);
 
     /* Загружаем IDT через 64-bit asm-обёртку */
     lidt_load(&idtp);

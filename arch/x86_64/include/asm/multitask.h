@@ -17,6 +17,19 @@ uint64_t *prepare_initial_stack(void (*entry)(void),
                                 uintptr_t argv_ptr,
                                 int user_mode);
 
+/* Кадр iretq для нового user-процесса; в user-память не пишет. */
+uint64_t *prepare_initial_user_stack(uint64_t entry, void *kstack_top,
+                                     uint64_t user_rsp, int argc,
+                                     uint64_t argv_va);
+
+/* Кадр для ребёнка при fork: gprs родителя, rax = 0. */
+uint64_t *prepare_initial_stack_from_frame(const uint64_t *gprs,
+                                           const void *frame,
+                                           void *kstack_top);
+
+/* Переписать кадр iretq под новый образ при exec. */
+void patch_frame_for_exec(void *frame, uint64_t entry, uint64_t user_rsp);
+
 void update_kernel_stack(uint64_t kstack_top);
 
 void init_task_switching(void);

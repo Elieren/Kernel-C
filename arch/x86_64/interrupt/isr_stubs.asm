@@ -61,7 +61,7 @@ ISR_NOERR 31    ; reserved
 
 ; общий вход: на стеке vector, error_code и кадр CPU
 isr_exception_common:
-    cld
+    SANITIZE_FLAGS
 
     push rax
     push rcx

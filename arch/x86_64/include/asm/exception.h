@@ -48,6 +48,21 @@ typedef struct __attribute__((packed))
     uint64_t rip, cs, rflags, rsp, ss;
 } exception_frame_t;
 
+/* Кадр iretq, как его видит syscall_handler (не exception_frame_t). */
+typedef struct
+{
+    uint64_t rip, cs, rflags, rsp, ss;
+} syscall_iret_frame_t;
+
 void exception_dispatch(exception_frame_t *frame);
+
+/* RSP кадра возврата в ring 3 обязан быть каноническим user-адресом. */
+static inline int user_rsp_ok(uint64_t rsp)
+{
+    return (rsp >> 47) == 0;
+}
+
+/* Аварийно завершить user-задачу при плохом кадре iretq (из asm, до swapgs). */
+void user_bad_frame_exit(void);
 
 #endif

@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <stdbool.h>
+#include <boot/bootinfo.h>
 
 #define ACPI_MAX_CPUS 1024
 #define ACPI_MAX_IOAPICS 4
@@ -66,14 +67,15 @@ typedef struct
     uint32_t lapic_nmi_count;
 } acpi_info_t;
 
-/* Разбирает ACPI (RSDP -> RSDT/XSDT -> MADT).
-   rsdp_phys — адрес RSDP из Multiboot2 (0, если нет).
-   Возвращает true, если MADT найден. */
-bool acpi_init(uint64_t rsdp_phys);
+/* Разбирает ACPI (RSDP -> RSDT/XSDT -> MADT) с проверкой регионов boot_info.
+   bi — карта памяти загрузки (границы/типы регионов, max_phys_addr).
+   rsdp_phys — физический адрес RSDP из Multiboot2 (копия в .bss) или 0.
+   Возвращает true, если MADT найден; при любой ошибке false (без panic). */
+bool acpi_init(const boot_info_t *bi, uint64_t rsdp_phys);
 
 const acpi_info_t *acpi_get_info(void);
 
-/* Физический адрес таблицы по сигнатуре или 0 */
+/* Физический адрес таблицы по сигнатуре или 0 (валидируется в пределах boot_info). */
 uint64_t acpi_find_table(const char *signature);
 
 void acpi_dump_to_serial(void);

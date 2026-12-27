@@ -308,7 +308,7 @@ static bool ps2_keyboard_init(void)
     if (response != KBD_RESPONSE_ACK)
         return false;
 
-    task_create(ps2_keyboard_worker, 0, "PS2KbdWorker")->background = 1;
+    task_create_ex(ps2_keyboard_worker, 0, "PS2KbdWorker", 1, 0);
 
     // Инициализация состояния
     g_shift = false;

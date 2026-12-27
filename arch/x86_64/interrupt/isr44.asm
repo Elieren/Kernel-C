@@ -7,6 +7,7 @@ extern ps2_mouse_handler
 
 isr44:
     SWAPGS_IF_USER 8
+    SANITIZE_FLAGS
     ; сохраняем регистры
     push rax
     push rbx
@@ -44,6 +45,7 @@ isr44:
     pop rbx
     pop rax
 
+    IRETQ_USER_RSP_CHECK
     SWAPGS_IF_USER 8
     iretq
 

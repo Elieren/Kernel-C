@@ -64,7 +64,7 @@ void tasks_init(void)
     fsd_start();
     task_create(autorun_task, 0, "Autorun");
 
-    task_create(zombie_reaper_task, 0, "ZombieReap")->background = 1;
+    task_create_ex(zombie_reaper_task, 0, "ZombieReap", 1, 0);
     if (graphics_mode)
-        task_create(screen_refresh, 0, "ScreenRefresh")->background = 1;
+        task_create_ex(screen_refresh, 0, "ScreenRefresh", 1, 0);
 }

@@ -7,6 +7,7 @@ extern ps2_keyboard_handler
 
 isr33:
     SWAPGS_IF_USER 8
+    SANITIZE_FLAGS
     ; сохраняем регистры
     push rax
     push rbx
@@ -44,6 +45,7 @@ isr33:
     pop rbx
     pop rax
 
+    IRETQ_USER_RSP_CHECK
     SWAPGS_IF_USER 8
     iretq
 

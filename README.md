@@ -114,6 +114,8 @@ The goal is not to create a fully functional OS, but to understand how its key m
 
 * [x] File system is out of the BKL: requests go to the `fsd` kernel thread through a lock-free queue, callers sleep, other tasks and syscalls keep running during disk I/O.
 
+* [x] Virtual address space: user, direct map, vmalloc/stacks/per-CPU, MMIO window and higher-half kernel; transition from identity-map to higher-half.
+
 ## Iist of available commands:
 To view the list of available commands, use the "help" command.
 
