@@ -332,7 +332,13 @@ void task_wait_irq(void)
     local_irq_disable();
 
     if (other_task_ready())
+    {
         arch_sched_yield();
+        /* Ждущие задачи могут уступать CPU только друг другу. Без окна
+         * ядро не примет ни таймер, ни IPI сброса TLB, и инициатор
+         * shootdown, а с ним и вся система, встанет. */
+        local_irq_window();
+    }
     else
         safe_halt();
 

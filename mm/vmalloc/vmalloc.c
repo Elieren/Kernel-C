@@ -12,7 +12,7 @@
 #include <string.h>
 
 /* Учёт областей; фиксированный массив, не зависит от RAM. */
-#define VMAP_MAX_AREAS 1024
+#define VMAP_MAX_AREAS 16384
 
 typedef struct
 {

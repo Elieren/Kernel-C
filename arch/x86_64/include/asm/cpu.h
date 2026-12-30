@@ -161,6 +161,13 @@ static inline void safe_halt(void)
     __asm__ volatile("sti; hlt" ::: "memory");
 }
 
+/* открыть на одну инструкцию окно для отложенных прерываний (IF=0 на выходе).
+ * sti действует после следующей инструкции, поэтому nop обязателен. */
+static inline void local_irq_window(void)
+{
+    __asm__ volatile("sti; nop; cli" ::: "memory");
+}
+
 static inline unsigned long save_flags(void)
 {
     unsigned long flags;
