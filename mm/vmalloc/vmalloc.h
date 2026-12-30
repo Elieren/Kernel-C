@@ -32,7 +32,7 @@ bool   vmalloc_ready(void);              /* инициализировано (pm
 bool   vmalloc_owns(const void *ptr);    /* ptr — начало живой области       */
 size_t vmalloc_usable_size(const void *ptr); /* виртуальный размер области   */
 
-/* Запомнить PML4 ядра и заранее создать PDPT слотов окна. */
+/* Инициализировать окно и заранее создать таблицы верхнего уровня слотов. */
 void vmalloc_init(void);
 
 #endif /* MM_VMALLOC_H */

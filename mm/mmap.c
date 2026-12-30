@@ -68,7 +68,7 @@ static int vma_split_room(mm_t *mm, uint64_t addr, uint64_t end)
 
 long sys_brk(mm_t *mm, uint64_t addr)
 {
-    if (!mm || !mm->pml4)
+    if (!mm || !mm->pt_root)
         return -1;
 
     /* addr == 0 — «спросить текущий brk» (как brk(0) в POSIX) */
@@ -220,7 +220,7 @@ static int mmap_find_free(mm_t *mm, uint64_t len, uint64_t *out)
 
 long sys_mmap(mm_t *mm, uint64_t addr_hint, uint64_t len, uint64_t prot)
 {
-    if (!mm || !mm->pml4)
+    if (!mm || !mm->pt_root)
         return -1;
 
     uint64_t bytes = len_to_pages(len);
@@ -280,7 +280,7 @@ refuse:
 
 long sys_munmap(mm_t *mm, uint64_t addr, uint64_t len)
 {
-    if (!mm || !mm->pml4)
+    if (!mm || !mm->pt_root)
         return -1;
 
     if (addr & (PAGE_SIZE - 1))
@@ -373,7 +373,7 @@ refuse:
 
 long sys_mprotect(mm_t *mm, uint64_t addr, uint64_t len, uint64_t prot)
 {
-    if (!mm || !mm->pml4)
+    if (!mm || !mm->pt_root)
         return -1;
 
     if (addr & (PAGE_SIZE - 1))
@@ -425,7 +425,7 @@ long sys_mprotect(mm_t *mm, uint64_t addr, uint64_t len, uint64_t prot)
         {
             uint64_t pa = 0;
 
-            if (!paging_get_user_page(mm->pml4, page, &pa, NULL))
+            if (!paging_get_user_page(mm->pt_root, page, &pa, NULL))
                 continue;
 
             /* Общая страница после fork (CoW): W=0|COW, копию сделает первая запись. */
@@ -434,7 +434,7 @@ long sys_mprotect(mm_t *mm, uint64_t addr, uint64_t len, uint64_t prot)
             if ((vprot & VMA_W) && pg && pg->refcount > 1)
                 perm = (vprot & ~(uint32_t)VMA_W) | USER_PERM_COW;
 
-            (void)paging_protect_user_page(mm->pml4, page, perm);
+            (void)paging_protect_user_page(mm->pt_root, page, perm);
         }
 
         mm->vma[idx].prot = vprot;
@@ -526,7 +526,7 @@ int mm_vma_snapshot(mm_t *mm, vma_info_t *buf, size_t max)
 
 long sys_malloc_vma(mm_t *mm, uint64_t bytes)
 {
-    if (!mm || !mm->pml4)
+    if (!mm || !mm->pt_root)
         return 0;
     /* Учитываем и в счётчиках mmap, как mmap(0, ..). */
 
@@ -584,7 +584,7 @@ static uint64_t malloc_block_size(const mm_t *mm, uint64_t ptr)
 /* Снять VMA_MALLOC с ptr и её страницы; чужой указатель игнорируется. */
 long sys_free_vma(mm_t *mm, uint64_t ptr)
 {
-    if (!mm || !mm->pml4 || ptr == 0)
+    if (!mm || !mm->pt_root || ptr == 0)
         return 0;
 
     ptr = PAGE_ALIGN_DOWN(ptr);
@@ -626,7 +626,7 @@ long sys_free_vma(mm_t *mm, uint64_t ptr)
 
 long sys_realloc_vma(mm_t *mm, uint64_t ptr, uint64_t bytes)
 {
-    if (!mm || !mm->pml4)
+    if (!mm || !mm->pt_root)
         return 0;
 
     if (bytes == 0)

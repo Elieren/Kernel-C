@@ -2,6 +2,7 @@
  * через трамплин (0x8000). Тик PIT приходит только на BSP; у каждого AP свой
  * периодический таймер LAPIC (вектор LAPIC_TIMER_VECTOR), IPI для тика не нужны. */
 #include <asm/smp.h>
+#include <asm/pgtable.h>
 #include <asm/acpi.h>
 #include <asm/lapic.h>
 #include <asm/tlb.h>
@@ -289,7 +290,7 @@ static void ap_pml4_build(void)
     /* низкая identity 0..1 ГиБ для трамплина */
     ap[0] = virt_to_phys(ap_boot_pdpt_low) | 0x003;
 
-    const uint64_t *k = (const uint64_t *)phys_to_virt(paging_kernel_cr3());
+    const uint64_t *k = (const uint64_t *)phys_to_virt(paging_kernel_root_pa());
     for (uint32_t i = PML4_KERNEL_FIRST; i < 512; i++)
         ap[i] = k[i];
 

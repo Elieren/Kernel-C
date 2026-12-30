@@ -2,31 +2,13 @@
 #include "string.h"
 #include <stdint.h>
 #include "kernel/panic/panic.h"
+#include <asm/memcpy.h>
 
 /* =================== MEM =================== */
-void *memcpy(void *dst_, const void *src_, size_t n)
+#ifndef ARCH_HAS_COPY_FORWARD
+/* Переносимый запасной вариант: побайтно + словами при совпадении выравнивания. */
+static void copy_forward_c(unsigned char *dst, const unsigned char *src, size_t n)
 {
-    if (!dst_ || !src_)
-    {
-        panic("MEMCPY_NULL_POINTER", false, true);
-    }
-
-    unsigned char *dst = (unsigned char *)dst_;
-    const unsigned char *src = (const unsigned char *)src_;
-    void *ret = dst_;
-
-    if (n == 0 || dst == src)
-        return ret;
-
-#if defined(__x86_64__) || defined(__i386__)
-    /* На x86/x86_64 rep movsb очень быстрый */
-    __asm__ volatile(
-        "rep movsb"
-        : "+D"(dst), "+S"(src), "+c"(n)
-        :
-        : "memory");
-    return ret;
-#else
     const size_t W = sizeof(unsigned long);
     uintptr_t dst_addr = (uintptr_t)dst;
     uintptr_t src_addr = (uintptr_t)src;
@@ -79,9 +61,29 @@ void *memcpy(void *dst_, const void *src_, size_t n)
     {
         *dst++ = *src++;
     }
-
-    return ret;
+}
 #endif
+
+void *memcpy(void *dst_, const void *src_, size_t n)
+{
+    if (!dst_ || !src_)
+    {
+        panic("MEMCPY_NULL_POINTER", false, true);
+    }
+
+    unsigned char *dst = (unsigned char *)dst_;
+    const unsigned char *src = (const unsigned char *)src_;
+    void *ret = dst_;
+
+    if (n == 0 || dst == src)
+        return ret;
+
+#ifdef ARCH_HAS_COPY_FORWARD
+    arch_copy_forward(dst, src, n);
+#else
+    copy_forward_c(dst, src, n);
+#endif
+    return ret;
 }
 
 void *memset(void *s, int c, size_t n)
@@ -159,32 +161,11 @@ void *memmove(void *dst0, const void *src0, size_t n)
 
     if (dst < src) /* копируем вперед */
     {
-#if defined(__x86_64__)
-        /* прямой rep movsb корректен и при перекрытии */
-        __asm__ volatile("cld; rep movsb"
-                         : "+D"(dst), "+S"(src), "+c"(n)
-                         :
-                         : "memory");
+#ifdef ARCH_HAS_COPY_FORWARD
+        /* прямое копирование вперёд корректно и при перекрытии */
+        arch_copy_forward(dst, src, n);
 #else
-        size_t word = sizeof(uintptr_t);
-        while (n && ((uintptr_t)dst & (word - 1)))
-        {
-            *dst++ = *src++;
-            --n;
-        }
-
-        uintptr_t *dw = (uintptr_t *)dst;
-        const uintptr_t *sw = (const uintptr_t *)src;
-        while (n >= word)
-        {
-            *dw++ = *sw++;
-            n -= word;
-        }
-
-        dst = (unsigned char *)dw;
-        src = (const unsigned char *)sw;
-        while (n--)
-            *dst++ = *src++;
+        copy_forward_c(dst, src, n);
 #endif
     }
     else /* dst > src - копируем назад */

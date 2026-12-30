@@ -31,21 +31,21 @@ mm_t *mm_create(void)
 
     memset(mm, 0, sizeof(*mm));
 
-    /* Верх PML4[256..511] — ссылки на таблицы ядра. */
-    mm->pml4 = paging_new_root();
-    if (!mm->pml4)
+    /* Верхняя половина корня — ссылки на таблицы ядра. */
+    mm->pt_root = paging_new_root();
+    if (!mm->pt_root)
     {
         free(mm);
         return NULL;
     }
-    mm->pml4_pa = virt_to_phys(mm->pml4);
+    mm->pt_root_pa = virt_to_phys(mm->pt_root);
 
     mm->vma_limit = MM_VMA_LIMIT_DEFAULT;
     mm->vma_cap = mm->vma_limit;
     mm->vma = (struct vma *)malloc((size_t)mm->vma_cap * sizeof(vma_t));
     if (!mm->vma)
     {
-        paging_destroy_user_task(mm->pml4);
+        paging_destroy_user_task(mm->pt_root);
         free(mm);
         return NULL;
     }
@@ -82,12 +82,12 @@ void mm_destroy(mm_t *mm)
     for (uint32_t i = 0; i < mm->nr_vma; i++)
         mm_unmap_range(mm, mm->vma[i].start, mm->vma[i].end);
 
-    /* Таблицы задачи и корень — обратно в pmm; верх PML4 — таблицы ядра. */
-    if (mm->pml4)
+    /* Таблицы задачи и корень — обратно в pmm; верхняя половина — ядра. */
+    if (mm->pt_root)
     {
-        paging_destroy_user_task(mm->pml4);
-        mm->pml4 = NULL;
-        mm->pml4_pa = 0;
+        paging_destroy_user_task(mm->pt_root);
+        mm->pt_root = NULL;
+        mm->pt_root_pa = 0;
     }
 
     if (mm->vma)
@@ -113,7 +113,7 @@ void mm_unref(mm_t *mm)
 /* Клон адресного пространства для fork: страницы общие, запись — CoW. */
 mm_t *mm_dup(mm_t *parent)
 {
-    if (!parent || !parent->pml4 || !parent->vma)
+    if (!parent || !parent->pt_root || !parent->vma)
         return NULL;
 
     mm_t *child = mm_create();
@@ -152,12 +152,12 @@ mm_t *mm_dup(mm_t *parent)
         {
             uint64_t pa = 0;
 
-            if (!paging_get_user_page(parent->pml4, va, &pa, NULL))
+            if (!paging_get_user_page(parent->pt_root, va, &pa, NULL))
                 continue;                 /* demand: выдаст #PF */
 
             pmm_get_page(pa);             /* до снятия W в parent */
 
-            if (!paging_set_user_page(child->pml4, va, pa, cperm))
+            if (!paging_set_user_page(child->pt_root, va, pa, cperm))
             {
                 /* откат ссылки */
                 if (pmm_put_page(pa))
@@ -167,8 +167,8 @@ mm_t *mm_dup(mm_t *parent)
 
             if (vprot & VMA_W)
             {
-                /* W=0|PTE_COW */
-                if (!paging_set_user_page_cow(parent->pml4, va))
+                /* W=0|CoW */
+                if (!paging_set_user_page_cow(parent->pt_root, va))
                     goto fail;            /* child уже держит: mm_unref вернёт */
                 tlb_flush_mm(parent, va, PAGE_SIZE);
 
@@ -196,7 +196,7 @@ fail:
 void mm_switch(mm_t *mm)
 {
 /* NULL -> CR3 ядра. */
-    paging_switch(mm ? mm->pml4 : NULL);
+    paging_switch(mm ? mm->pt_root : NULL);
 }
 
 /* Бит CPU в cpumask; CPU >= 64 не учитываются. */
@@ -236,16 +236,16 @@ bool mm_is_active_other(const mm_t *mm)
 
 int mm_map_page(mm_t *mm, uint64_t va, uint64_t pa, uint32_t prot)
 {
-    if (!mm || !mm->pml4)
+    if (!mm || !mm->pt_root)
         return -1;
 
     va = PAGE_ALIGN_DOWN(va);
     pa = PAGE_ALIGN_DOWN(pa);
 
     /* Учитывать RSS только для новой страницы. */
-    int had = paging_get_user_page(mm->pml4, va, NULL, NULL);
+    int had = paging_get_user_page(mm->pt_root, va, NULL, NULL);
 
-    if (!paging_set_user_page(mm->pml4, va, pa, prot))
+    if (!paging_set_user_page(mm->pt_root, va, pa, prot))
         return -1;
 
     /* paging_set_user_page TLB не сбрасывает. */
@@ -261,7 +261,7 @@ int mm_map_page(mm_t *mm, uint64_t va, uint64_t pa, uint32_t prot)
 /* Копия между user VA одного mm; страницы должны быть замаплены. */
 int mm_copy_va(mm_t *mm, uint64_t dst, uint64_t src, size_t n)
 {
-    if (!mm || !mm->pml4)
+    if (!mm || !mm->pt_root)
         return -1;
 
     while (n)
@@ -289,16 +289,16 @@ int mm_copy_va(mm_t *mm, uint64_t dst, uint64_t src, size_t n)
 
 int mm_unmap_page(mm_t *mm, uint64_t va)
 {
-    if (!mm || !mm->pml4)
+    if (!mm || !mm->pt_root)
         return -1;
 
     va = PAGE_ALIGN_DOWN(va);
 
     uint64_t pa = 0;
-    if (!paging_get_user_page(mm->pml4, va, &pa, NULL))
+    if (!paging_get_user_page(mm->pt_root, va, &pa, NULL))
         return -1;
 
-    if (!paging_unmap_user_page(mm->pml4, va))
+    if (!paging_unmap_user_page(mm->pt_root, va))
         return -1;
 
     if (mm->rss_pages)
@@ -324,7 +324,7 @@ int mm_unmap_page(mm_t *mm, uint64_t va)
 
 void mm_unmap_range(mm_t *mm, uint64_t start, uint64_t end)
 {
-    if (!mm || !mm->pml4)
+    if (!mm || !mm->pt_root)
         return;
 
     start = PAGE_ALIGN_DOWN(start);
@@ -337,7 +337,7 @@ void mm_unmap_range(mm_t *mm, uint64_t start, uint64_t end)
 
     /* Пустые PT/PD/PDPT — в pmm, иначе пользователь копит таблицы
        mmap/munmap'ом вне process_limit. */
-    paging_trim_user_range(mm->pml4, start, end);
+    paging_trim_user_range(mm->pt_root, start, end);
 }
 
 /* user VA -> адрес ядра (PA из PTE + direct map). */
@@ -345,9 +345,9 @@ void *mm_kva(const mm_t *mm, uint64_t va)
 {
     uint64_t pa = 0;
 
-    if (!mm || !mm->pml4)
+    if (!mm || !mm->pt_root)
         return NULL;
-    if (!paging_get_user_page(mm->pml4, va, &pa, NULL))
+    if (!paging_get_user_page(mm->pt_root, va, &pa, NULL))
         return NULL;
     return (void *)((uint8_t *)phys_to_virt(pa) + (va & (PAGE_SIZE - 1)));
 }

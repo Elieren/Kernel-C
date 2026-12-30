@@ -15,32 +15,24 @@ uint64_t pool_phys(const uint64_t *pt);
 /* ─── Public API ────────────────────────────────────────────────── */
 void paging_init(uint64_t total_phys_mem);
 
-/* Физический адрес PML4 ядра; 0 — до paging_init(). */
-uint64_t paging_kernel_cr3(void);
+/* Физический адрес корня таблиц ядра; 0 — до paging_init(). */
+uint64_t paging_kernel_root_pa(void);
 
-/* CR3 ядра (PA + флаги); доступен ассемблерному ap_entry64. */
-extern uint64_t g_kernel_cr3;
-
-/* ─── NX (No-Execute) ───────────────────────────────────────────── */
-bool paging_nx_supported(void);
-bool paging_nx_enabled(void);
-bool paging_nx_usable(void);
-
-void paging_switch(uint64_t *pml4);
-void paging_destroy_user_task(uint64_t *pml4);
+void paging_switch(uint64_t *pt_root);
+void paging_destroy_user_task(uint64_t *pt_root);
 
 /* Страница-уровневые операции для mm_struct (va — user VA, pa — физический). */
 uint64_t *paging_new_root(void);
 uint64_t  paging_kernel_entry(uint32_t i4);
-int      paging_set_user_page(uint64_t *pml4, uint64_t va, uint64_t pa, uint32_t perm);
+int      paging_set_user_page(uint64_t *pt_root, uint64_t va, uint64_t pa, uint32_t perm);
 /* Пометить present-лист как CoW; TLB — вызывающий. */
-int      paging_set_user_page_cow(uint64_t *pml4, uint64_t va);
-int      paging_protect_user_page(uint64_t *pml4, uint64_t va, uint32_t perm);
-int      paging_unmap_user_page(uint64_t *pml4, uint64_t va);
-uint32_t paging_unmap_user_range(uint64_t *pml4, uint64_t start, uint64_t end);
+int      paging_set_user_page_cow(uint64_t *pt_root, uint64_t va);
+int      paging_protect_user_page(uint64_t *pt_root, uint64_t va, uint32_t perm);
+int      paging_unmap_user_page(uint64_t *pt_root, uint64_t va);
+uint32_t paging_unmap_user_range(uint64_t *pt_root, uint64_t start, uint64_t end);
 /* Освободить опустевшие PT/PD/PDPT в диапазоне (после снятия листьев). */
-void     paging_trim_user_range(uint64_t *pml4, uint64_t start, uint64_t end);
-int      paging_get_user_page(const uint64_t *pml4, uint64_t va, uint64_t *out_pa, uint32_t *out_perm);
+void     paging_trim_user_range(uint64_t *pt_root, uint64_t start, uint64_t end);
+int      paging_get_user_page(const uint64_t *pt_root, uint64_t va, uint64_t *out_pa, uint32_t *out_perm);
 
 /* Права user-страницы (W^X); совпадают с VMA_W/VMA_X/VMA_PROT_NONE. */
 #define USER_PERM_W 0x1u

@@ -34,6 +34,12 @@ void update_kernel_stack(uint64_t kstack_top);
 
 void init_task_switching(void);
 
+/* Проверка кадра задачи (RIP/CS/RSP), определение user-кадра и
+   инициализация TSS ядра. */
+int arch_task_frame_ok(const uint64_t *regs);
+int arch_task_frame_is_user(const uint64_t *regs);
+void arch_sched_cpu_init(void);
+
 /* Вход в планировщик из кода ядра */
 static inline void arch_sched_yield(void)
 {

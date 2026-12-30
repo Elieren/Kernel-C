@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <stdbool.h>
+#include <boot/bootinfo.h>
 
 /* Multiboot magic values, передаваемые загрузчиком в EAX. */
 #define MULTIBOOT1_BOOTLOADER_MAGIC 0x2BADB002u
@@ -14,16 +15,6 @@ typedef struct __attribute__((packed))
     uint32_t type; /* тип тега (например, 8 = framebuffer) */
     uint32_t size; /* общий размер тега в байтах (включая эти 8 байт) */
 } mb2_tag_t;
-
-typedef struct
-{
-    uint64_t addr;   /* физический адрес начала фреймбуфера */
-    uint32_t pitch;  /* количество байт в одной строке (0, если неизвестно) */
-    uint32_t width;  /* ширина экрана в пикселях */
-    uint32_t height; /* высота экрана в пикселях */
-    uint8_t bpp;     /* количество бит на пиксель (0, если неизвестно) */
-    uint8_t fb_type; /* тип фреймбуфера (например, RGB = 1, текстовый = 2 и т.п.) */
-} framebuffer_info_t;
 
 #define MB2_MMAP_TYPE_AVAILABLE 1    /* 1 — доступна ОС */
 #define MB2_MMAP_TYPE_RESERVED 2     /* 2 — зарезервировано */
@@ -77,7 +68,6 @@ bool mb2_parse(uint64_t mb2_addr, uint32_t magic);
 framebuffer_info_t *get_framebuffer_info(void);
 uint64_t get_rsdp_address(void);
 uint64_t get_total_memory(void);
-uint64_t fb_calc_size(const framebuffer_info_t *fb);
 
 /* заполняется mb2_parse() */
 const mb2_mmap_t *get_mmap(void);

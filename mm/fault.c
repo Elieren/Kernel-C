@@ -20,7 +20,7 @@ static int fault_give_page(mm_t *mm, uint64_t va, uint32_t prot, uint64_t *out_p
         return 0;
 
     /* paging_set_user_page() сам делает tlb_flush_range(). */
-    if (!paging_set_user_page(mm->pml4, va, pa, prot))
+    if (!paging_set_user_page(mm->pt_root, va, pa, prot))
     {
         pmm_free_pages(pa, 0);
         return 0;
@@ -35,21 +35,21 @@ static int fault_give_page(mm_t *mm, uint64_t va, uint32_t prot, uint64_t *out_p
 }
 
 
-/* cr2 ниже VMA_GROWSDOWN: расширить стек на одну страницу в пределах stack_limit. */
-static vma_t *fault_grow_stack(mm_t *mm, uint64_t cr2, int *limit_hit)
+/* addr ниже VMA_GROWSDOWN: расширить стек на одну страницу в пределах stack_limit. */
+static vma_t *fault_grow_stack(mm_t *mm, uint64_t addr, int *limit_hit)
 {
     (void)limit_hit;
 
-    vma_t *v = vma_find_next(mm, cr2);
+    vma_t *v = vma_find_next(mm, addr);
     if (!v || !(v->flags & VMA_GROWSDOWN))
         return NULL;
 
-    uint64_t page = PAGE_ALIGN_DOWN(cr2);
+    uint64_t page = PAGE_ALIGN_DOWN(addr);
 
     if (page + PAGE_SIZE < v->start)
         return NULL;
 
-    if (cr2 < USER_TOP - mm->stack_limit)
+    if (addr < USER_TOP - mm->stack_limit)
         return NULL;
 
     uint32_t idx = (uint32_t)(v - mm->vma);
@@ -66,43 +66,43 @@ static vma_t *fault_grow_stack(mm_t *mm, uint64_t cr2, int *limit_hit)
 }
 
 
-/* 1 — доступ разрешён: PF_I требует X, PF_W — W, чтение — всегда. */
-static int fault_perm_ok(uint32_t prot, uint64_t err)
+/* 1 — доступ разрешён: FAULT_F_EXEC требует X, FAULT_F_WRITE — W, чтение — всегда. */
+static int fault_perm_ok(uint32_t prot, uint64_t flags)
 {
     if (prot & VMA_PROT_NONE)
         return 0;                     /* PROT_NONE: доступа нет вообще */
-    if (err & PF_ERR_I)
+    if (flags & FAULT_F_EXEC)
         return (prot & VMA_X) != 0;
-    if (err & PF_ERR_W)
+    if (flags & FAULT_F_WRITE)
         return (prot & VMA_W) != 0;
     return 1;
 }
 
 
 /* mm_lock(): два CPU могут одновременно обрабатывать #PF одного mm. */
-int mm_handle_fault(mm_t *mm, uint64_t cr2, uint64_t err)
+int mm_handle_fault(mm_t *mm, uint64_t addr, uint64_t flags)
 {
-    if (!mm || !mm->pml4)
+    if (!mm || !mm->pt_root)
         return FAULT_SEGV;
 
-    if (cr2 >= USER_TOP)
+    if (addr >= USER_TOP)
     {
         return FAULT_SEGV;
     }
 
     /* Ниже mmap_min_addr: страница 0 не мапится никогда. */
-    if (cr2 < mm->mmap_min_addr)
+    if (addr < mm->mmap_min_addr)
     {
         return FAULT_SEGV;
     }
 
     mm_lock();
 
-    vma_t *v = vma_find(mm, cr2);
+    vma_t *v = vma_find(mm, addr);
 
     if (!v)
     {
-        v = fault_grow_stack(mm, cr2, NULL);
+        v = fault_grow_stack(mm, addr, NULL);
         if (!v)
         {
             mm_unlock();
@@ -111,9 +111,9 @@ int mm_handle_fault(mm_t *mm, uint64_t cr2, uint64_t err)
     }
 
     /* Страницы нет: demand paging для анонимной VMA. */
-    if (!(err & PF_ERR_P))
+    if (!(flags & FAULT_F_PRESENT))
     {
-        if (!fault_perm_ok(v->prot, err))
+        if (!fault_perm_ok(v->prot, flags))
         {
             mm_unlock();
             return FAULT_SEGV;
@@ -127,7 +127,7 @@ int mm_handle_fault(mm_t *mm, uint64_t cr2, uint64_t err)
 
         uint32_t prot = v->prot;
 
-        if (!fault_give_page(mm, cr2, prot, NULL))
+        if (!fault_give_page(mm, addr, prot, NULL))
         {
             mm_unlock();
             return FAULT_BUS;
@@ -136,14 +136,14 @@ int mm_handle_fault(mm_t *mm, uint64_t cr2, uint64_t err)
         return FAULT_RESOLVED;
     }
 
-    if (!fault_perm_ok(v->prot, err))
+    if (!fault_perm_ok(v->prot, flags))
     {
         mm_unlock();
         return FAULT_SEGV;
     }
 
     /* Права даёт VMA; mm_cow_fault() решит — копия или W обратно. */
-    int cow = mm_cow_fault(mm, cr2, err);
+    int cow = mm_cow_fault(mm, addr, flags);
 
     if (cow == FAULT_RESOLVED)
     {
@@ -167,7 +167,7 @@ int mm_prefault(mm_t *mm, uint64_t va, size_t len)
 
 int mm_fault_in(mm_t *mm, uint64_t va, size_t len, int write)
 {
-    if (!mm || !mm->pml4)
+    if (!mm || !mm->pt_root)
         return FAULT_SEGV;
     if (len == 0)
         return FAULT_RESOLVED;
@@ -185,7 +185,7 @@ int mm_fault_in(mm_t *mm, uint64_t va, size_t len, int write)
         uint64_t pa = 0;
         uint32_t leaf = 0;
 
-        if (paging_get_user_page(mm->pml4, page, &pa, &leaf))
+        if (paging_get_user_page(mm->pt_root, page, &pa, &leaf))
         {
             if (!write || !(leaf & USER_PERM_COW))
                 continue;
@@ -197,7 +197,7 @@ int mm_fault_in(mm_t *mm, uint64_t va, size_t len, int write)
                 rc = FAULT_SEGV;
                 break;
             }
-            int cow = mm_cow_fault(mm, page, PF_ERR_P | PF_ERR_W);
+            int cow = mm_cow_fault(mm, page, FAULT_F_PRESENT | FAULT_F_WRITE);
             if (cow != FAULT_RESOLVED)
             {
                 rc = cow;
@@ -246,18 +246,18 @@ int mm_fault_in(mm_t *mm, uint64_t va, size_t len, int write)
 }
 
 /* CoW-отказ: страница общая (refcount > 1) — скопировать, иначе вернуть W. */
-int mm_cow_fault(mm_t *mm, uint64_t cr2, uint64_t err)
+int mm_cow_fault(mm_t *mm, uint64_t addr, uint64_t flags)
 {
-    (void)err;
+    (void)flags;
 
-    if (!mm || !mm->pml4)
+    if (!mm || !mm->pt_root)
         return FAULT_SEGV;
 
-    uint64_t va = PAGE_ALIGN_DOWN(cr2);
+    uint64_t va = PAGE_ALIGN_DOWN(addr);
     uint64_t pa = 0;
     uint32_t prot = 0;
 
-    if (!paging_get_user_page(mm->pml4, va, &pa, &prot))
+    if (!paging_get_user_page(mm->pt_root, va, &pa, &prot))
         return FAULT_SEGV;
 
     if (!(prot & USER_PERM_COW) || (prot & USER_PERM_NONE))
@@ -274,8 +274,8 @@ int mm_cow_fault(mm_t *mm, uint64_t cr2, uint64_t err)
 
         memcpy(phys_to_virt(newpa), phys_to_virt(pa), PAGE_SIZE);
 
-        /* paging_set_user_page() пишет лист целиком, PTE_COW стирается. */
-        if (!paging_set_user_page(mm->pml4, va, newpa, new_prot))
+        /* paging_set_user_page() пишет лист целиком, CoW-бит стирается. */
+        if (!paging_set_user_page(mm->pt_root, va, newpa, new_prot))
         {
             pmm_free_pages(newpa, 0);
             return FAULT_SEGV;
@@ -288,7 +288,7 @@ int mm_cow_fault(mm_t *mm, uint64_t cr2, uint64_t err)
     }
     else
     {
-        if (!paging_protect_user_page(mm->pml4, va, new_prot))
+        if (!paging_protect_user_page(mm->pt_root, va, new_prot))
             return FAULT_SEGV;
         if (p)
             p->flags &= (uint16_t)~PG_COW;

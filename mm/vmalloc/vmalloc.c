@@ -1,26 +1,15 @@
 /* mm/vmalloc/vmalloc.c — виртуально-непрерывные буферы ядра.
-   PDPT-уровень окна (PML4[384..447]) создаётся в vmalloc_init и не
-   освобождается (на него ссылаются копии PML4 в user-задачах); пустые
-   PT/PD освобождаются при vfree() и откате неудачного vmap_alloc_locked(). */
+   Таблицы страниц окна и их освобождение реализует arch/x86_64/mm/kmap.c. */
 
 #include "vmalloc.h"
 #include "mm/layout.h"
 #include "mm/pmm/pmm.h"
 #include "mm/paging/paging.h"
 #include "mm/malloc/malloc.h"
+#include "mm/kmap.h"
 #include "lib/sync/spinlock/spinlock.h"
-#include <asm/cpu.h>
 #include <asm/tlb.h>
 #include <string.h>
-
-/* Биты атрибутов кэша в PTE (для самопроверки WB). */
-#define VMAP_PTE_PWT (1ULL << 3)
-#define VMAP_PTE_PCD (1ULL << 4)
-#define VMAP_PTE_PAT (1ULL << 7)   /* бит 7 — PAT, не PS */
-
-/* Слоты PML4 окна. */
-#define VMAP_PML4_FIRST PML4_VMALLOC
-#define VMAP_PML4_LAST  (PML4_VMALLOC + (uint32_t)(VMALLOC_SIZE >> 39)) /* 448 */
 
 /* Учёт областей; фиксированный массив, не зависит от RAM. */
 #define VMAP_MAX_AREAS 1024
@@ -51,109 +40,9 @@ typedef struct
 
 static vmap_hole_t g_holes[VMAP_MAX_HOLES];
 static uint32_t    g_hole_count;
-static uint64_t    g_vmap_pml4_pa;             /* PML4 ЯДРА (слоты 384..447) */
 static bool        g_ready;
 
 static spinlock_t g_vmap_lock = SPINLOCK_INIT;
-
-
-static inline uint64_t vmap_read_cr3(void)
-{
-    uint64_t v;
-    __asm__ volatile("mov %%cr3, %0" : "=r"(v));
-    return v;
-}
-
-/* NX ставится только при EFER.NXE = 1. */
-static uint64_t vmap_nx_mask(void)
-{
-    return (cpu_has_nx() && cpu_efer_nxe_enabled()) ? PTE_NX : 0ULL;
-}
-
-/* Флаги листа по VMAP_F_*: по умолчанию P|W|NX, для VMAP_F_X — W^X. */
-static uint64_t vmap_leaf_flags(uint64_t flags)
-{
-    uint64_t f = PTE_P | vmap_nx_mask();
-
-    if (!(flags & VMAP_F_RO))
-        f |= PTE_W;
-
-    if (flags & VMAP_F_X)
-    {
-        f &= ~PTE_NX;
-        f &= ~PTE_W;
-    }
-    return f;
-}
-
-
-/* Страница таблицы из pmm. */
-static uint64_t vmap_alloc_table(void)
-{
-    uint64_t pa = pmm_alloc_pages_zeroed(0, PMM_ZONE_MASK_KERNEL_PHYS);
-
-    if (!pa)
-        return 0;
-    return pa;
-}
-
-/* Вернуть пустую таблицу PT/PD в pmm (под g_vmap_lock). PDPT сюда не
-   попадает: PML4-слоты окна предсозданы и не снимаются. */
-static void vmap_free_table(uint64_t pa)
-{
-    if (!pa)
-        return;
-    pmm_free_pages(pa, 0);
-}
-
-/* PML4 ядра; физ. адрес кэшируется. */
-static uint64_t vmap_pml4_pa(void)
-{
-    if (!g_vmap_pml4_pa)
-    {
-        g_vmap_pml4_pa = paging_kernel_cr3();
-        if (!g_vmap_pml4_pa)
-            g_vmap_pml4_pa = vmap_read_cr3() & PTE_ADDR;
-    }
-    return g_vmap_pml4_pa;
-}
-
-/* PTE для VA в окне; create — создать недостающие таблицы. */
-static uint64_t *vmap_pte(uint64_t va, int create)
-{
-    if (!is_vmalloc_addr(va))
-        return NULL;
-
-    uint64_t *pml4 = (uint64_t *)phys_to_virt(vmap_pml4_pa());
-    uint32_t i4 = PML4_IDX(va);
-
-    if (i4 < VMAP_PML4_FIRST || i4 >= VMAP_PML4_LAST)
-        return NULL;
-
-    uint32_t idx[3] = { i4, PDPT_IDX(va), PD_IDX(va) };
-    uint64_t *tbl = pml4;
-
-    for (int lvl = 0; lvl < 3; lvl++)
-    {
-        uint64_t *e = &tbl[idx[lvl]];
-
-        if (!(*e & PTE_P))
-        {
-            if (!create)
-                return NULL;
-            uint64_t pa = vmap_alloc_table();
-            if (!pa)
-                return NULL;
-            /* U/S = 0 на всех уровнях: окно только для ядра */
-            *e = pa | PTE_P | PTE_W;
-        }
-        if (*e & PTE_PS)
-            return NULL;   /* крупная страница на пути */
-
-        tbl = (uint64_t *)phys_to_virt(*e & PTE_ADDR);
-    }
-    return &tbl[PT_IDX(va)];
-}
 
 
 #define VMAP_FREE_CHUNK 32u   /* страниц на один tlb_flush_range */
@@ -171,16 +60,7 @@ static void vmap_unmap_locked(uint64_t va, size_t pages, int owned)
             n = VMAP_FREE_CHUNK;
 
         for (size_t i = 0; i < n; i++)
-        {
-            uint64_t *pte = vmap_pte(va + (uint64_t)(done + i) * PAGE_SIZE, 0);
-
-            pas[i] = 0;
-            if (pte && (*pte & PTE_P))
-            {
-                pas[i] = *pte & PTE_ADDR;
-                *pte = 0;
-            }
-        }
+            pas[i] = arch_kunmap_page(va + (uint64_t)(done + i) * PAGE_SIZE);
 
         tlb_flush_range(0, va + (uint64_t)done * PAGE_SIZE, n * PAGE_SIZE);
 
@@ -195,11 +75,11 @@ static void vmap_unmap_locked(uint64_t va, size_t pages, int owned)
     }
 }
 
-/* Освободить пустые PT/PD в [start,end) после снятия листьев и TLB-сброса
-   (вызывать под g_vmap_lock). Соседние/чужие области в тех же таблицах
-   сохраняются: таблица освобождается только если в ней нет ни одной
-   present-записи. PDPT (PML4-слоты окна) не снимаем: они предсозданы в
-   vmalloc_init и скопированы в PML4 уже созданных user-задач. */
+/* Освободить пустые таблицы PT/PD в [start,end) после снятия листьев и
+   TLB-сброса (вызывать под g_vmap_lock). Соседние/чужие области в тех же
+   таблицах сохраняются: таблица освобождается только если в ней нет ни одной
+   present-записи. Таблицы верхнего уровня окна не снимаем: они предсозданы в
+   vmalloc_init и скопированы в корни таблиц уже созданных user-задач. */
 static void vmap_trim_tables_locked(uint64_t start, uint64_t end)
 {
     if (end <= start || !is_vmalloc_addr(start))
@@ -214,106 +94,10 @@ static void vmap_trim_tables_locked(uint64_t start, uint64_t end)
     if (end <= start)
         return;
 
-    uint64_t *pml4 = (uint64_t *)phys_to_virt(vmap_pml4_pa());
-    int changed = 0;
-
-    for (uint64_t va4 = start; va4 < end;)
-    {
-        uint32_t i4 = (uint32_t)PML4_IDX(va4);
-        /* Маска/сложение, а не i4 << 39: окно vmalloc лежит в верхней
-           (канонической) половине, старшие биты адреса нужно сохранять. */
-        uint64_t next4 = (va4 & ~((1ULL << 39) - 1)) + (1ULL << 39);
-        if (next4 > end)
-            next4 = end;
-
-        if (i4 < VMAP_PML4_FIRST || i4 >= VMAP_PML4_LAST)
-        {
-            va4 = next4;
-            continue;
-        }
-
-        uint64_t e4 = __atomic_load_n(&pml4[i4], __ATOMIC_ACQUIRE);
-        if ((e4 & PTE_P) && !(e4 & PTE_PS))
-        {
-            uint64_t *pdpt = (uint64_t *)phys_to_virt(e4 & PTE_ADDR);
-
-            for (uint64_t va3 = va4; va3 < next4;)
-            {
-                uint32_t i3 = (uint32_t)PDPT_IDX(va3);
-                uint64_t next3 = (va3 & ~((1ULL << 30) - 1)) + (1ULL << 30);
-                if (next3 > next4)
-                    next3 = next4;
-
-                uint64_t e3 = __atomic_load_n(&pdpt[i3], __ATOMIC_ACQUIRE);
-                if ((e3 & PTE_P) && !(e3 & PTE_PS))
-                {
-                    uint64_t *pd = (uint64_t *)phys_to_virt(e3 & PTE_ADDR);
-
-                    for (uint64_t va2 = va3; va2 < next3;)
-                    {
-                        uint32_t i2 = (uint32_t)PD_IDX(va2);
-                        uint64_t next2 =
-                            (va2 & ~((1ULL << 21) - 1)) + (1ULL << 21);
-                        if (next2 > next3)
-                            next2 = next3;
-
-                        uint64_t e2 = __atomic_load_n(&pd[i2], __ATOMIC_ACQUIRE);
-                        if ((e2 & PTE_P) && !(e2 & PTE_PS))
-                        {
-                            uint64_t *pt =
-                                (uint64_t *)phys_to_virt(e2 & PTE_ADDR);
-                            int empty = 1;
-
-                            for (int k = 0; k < 512; k++)
-                            {
-                                if (__atomic_load_n(&pt[k], __ATOMIC_RELAXED) &
-                                    PTE_P)
-                                {
-                                    empty = 0;
-                                    break;
-                                }
-                            }
-                            if (empty)
-                            {
-                                uint64_t pa = e2 & PTE_ADDR;
-                                __atomic_store_n(&pd[i2], 0, __ATOMIC_RELEASE);
-                                vmap_free_table(pa);
-                                changed = 1;
-                            }
-                        }
-                        va2 = next2;
-                    }
-
-                    /* PD мог опустеть после освобождения PT */
-                    int empty_pd = 1;
-                    for (int k = 0; k < 512; k++)
-                    {
-                        if (__atomic_load_n(&pd[k], __ATOMIC_RELAXED) & PTE_P)
-                        {
-                            empty_pd = 0;
-                            break;
-                        }
-                    }
-                    if (empty_pd)
-                    {
-                        uint64_t pa = e3 & PTE_ADDR;
-                        __atomic_store_n(&pdpt[i3], 0, __ATOMIC_RELEASE);
-                        vmap_free_table(pa);
-                        changed = 1;
-                    }
-                }
-                va3 = next3;
-            }
-        }
-        va4 = next4;
-    }
-
-    /* Изменили нелистовые записи и вернули таблицы в pmm — сбросить TLB и
-       paging-structure caches на всех ядрах до переиспользования страниц. */
-    if (changed)
+    /* Таблицы возвращаются в pmm под g_vmap_lock, затем сбрасывается TLB. */
+    if (arch_kmap_trim(start, end))
         tlb_flush_range(0, start, end - start);
 }
-
 
 
 /* Забрать первый подходящий диапазон из дыр; 1 — нашли. */
@@ -421,7 +205,8 @@ static void *vmap_alloc_locked(size_t npages, uint32_t flags,
         return NULL;
     }
 
-    uint64_t leaf = vmap_leaf_flags(flags);
+    uint64_t leaf = arch_kmap_prot(!(flags & VMAP_F_RO),
+                                   (flags & VMAP_F_X) != 0);
     size_t done = 0;
 
     /* VMAP_F_GUARD: первая страница остаётся без листа. */
@@ -436,7 +221,7 @@ static void *vmap_alloc_locked(size_t npages, uint32_t flags,
 
         if (phys)
         {
-            pa = phys[done] & PTE_ADDR;
+            pa = phys[done] & PAGE_MASK;
             if (pa == 0)
                 continue;               /* guard-страница: листа нет */
         }
@@ -447,25 +232,23 @@ static void *vmap_alloc_locked(size_t npages, uint32_t flags,
                 break;
         }
 
-        uint64_t *pte = vmap_pte(va + (uint64_t)done * PAGE_SIZE, 1);
-        if (!pte)
+        if (!arch_kmap_page(va + (uint64_t)done * PAGE_SIZE, pa, leaf))
         {
             if (!phys)
                 pmm_free_pages(pa, 0);
             break;
         }
-        *pte = pa | leaf;
     }
 
     if (done != npages)
     {
         /* Откат: снять уже записанные листья (vmap_unmap_locked сбрасывает
            TLB до возврата кадров), затем вернуть в pmm опустевшие PT/PD,
-           которые успел связать vmap_pte(..., create=1), и диапазон VA —
+           которые успел связать arch_kmap_page(), и диапазон VA —
            обратно в дыры. */
         vmap_unmap_locked(va, done, owned);
 
-        /* Индекс done тоже проверяем: неудачный vmap_pte() мог создать
+        /* Индекс done тоже проверяем: неудачный arch_kmap_page() мог создать
            пустые PD/PT до отказа выделения следующего уровня. */
         size_t touched = done + 1;
         if (touched > npages)
@@ -502,25 +285,8 @@ void vmalloc_init(void)
     if (g_ready)
         return;
 
-    g_vmap_pml4_pa = vmap_pml4_pa();
-
     /* Заранее создать PDPT всех слотов окна для видимости в user-таблицах. */
-    uint64_t *pml4 = (uint64_t *)phys_to_virt(g_vmap_pml4_pa);
-    uint32_t slots = 0;
-
-    for (uint32_t i = VMAP_PML4_FIRST; i < VMAP_PML4_LAST; i++)
-    {
-        if (!(pml4[i] & PTE_P))
-        {
-            uint64_t pa = vmap_alloc_table();
-            if (!pa)
-                break;
-            pml4[i] = pa | PTE_P | PTE_W;   /* U/S = 0: окно только ядру */
-        }
-        if (pml4[i] & PTE_PS)
-            break;
-        slots++;
-    }
+    arch_kmap_prealloc(VMALLOC_BASE, VMALLOC_SIZE);
 
     g_ready = true;
 }

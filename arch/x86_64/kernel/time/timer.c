@@ -1,6 +1,7 @@
 #include <asm/timer.h>
 #include <asm/io.h>
 #include <asm/lapic.h>
+#include <asm/pic.h>
 
 /* Чтение текущего значения счетчика PIT */
 uint16_t timer_read_counter(void)
@@ -70,4 +71,9 @@ void timer_init(uint32_t frequency)
 void timer_poll_delay_ms(uint32_t ms)
 {
     lapic_delay_ms(ms);
+}
+
+void arch_timer_irq_ack(void)
+{
+    pic_send_eoi(0);
 }

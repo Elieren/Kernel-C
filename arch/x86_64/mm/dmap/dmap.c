@@ -1,6 +1,7 @@
 /* dmap.c — direct map физической памяти: VA = DIRECT_MAP_BASE + PA */
 
 #include "mm/dmap/dmap.h"
+#include <asm/pgtable.h>
 #include "mm/layout.h"
 #include "mm/memblock/memblock.h"
 #include "kernel/panic/panic.h"

@@ -12,10 +12,10 @@
 #include "lib/string/string.h"
 #include "lib/sync/spinlock/spinlock.h"
 #include "kernel/syscall/syscall.h"
+#include <asm/syscall_regs.h>
 #include "fs/fat16/fs.h"
 #include <stdint.h>
 #include <stddef.h>
-#include <asm/tss.h>
 #include <asm/smp.h>
 #include <asm/exception.h>
 #include "kernel/panic/panic.h"
@@ -212,10 +212,7 @@ void scheduler_init(void)
     }
     next_pid = 1;
 
-    /* TSS для всех ядер, AP загрузят свои при старте */
-    for (uint32_t i = 0; i < MAX_TSS; i++)
-        tss_init_cpu(i);
-    tss_load_for_cpu(0);
+    arch_sched_cpu_init();
 }
 
 /* Вставка в кольцо (под g_sched_lock) */
@@ -507,15 +504,8 @@ void schedule_from_isr(uint64_t *regs, uint64_t **out_regs_ptr)
     /* Нельзя возвращаться в user-режим без page table: проверяем до изменения
      * состояния. Такую задачу не выбираем, ядро остаётся на текущем контексте. */
     {
-        uint64_t cs = next->regs ? next->regs[18] : 0;
-        uint64_t rip = next->regs ? next->regs[17] : 0;
-        uint64_t ursp = next->regs ? next->regs[20] : 0;
-        /* ядро и user-образы лежат выше 1 MiB; RIP ниже — мусор (iretq уйдёт на 0x3) */
-        int bad_rip = (rip < 0x100000ULL);
-        int bad_user_rsp = ((cs & 3) == 3) && !user_rsp_ok(ursp);
-        int bad_frame = (!next->regs) || (cs != 0x08 && cs != 0x1B) || bad_rip ||
-                        bad_user_rsp;
-        int user_no_pt = ((cs & 3) == 3) && !task_pml4(next);
+        int bad_frame = !arch_task_frame_ok(next->regs);
+        int user_no_pt = arch_task_frame_is_user(next->regs) && !task_pt_root(next);
         if (bad_frame || user_no_pt)
         {
             /* задачу с битым кадром нельзя запускать: помечаем зомби, её освободит
@@ -1120,7 +1110,7 @@ uint64_t task_exec_elf(const void *file_data, size_t file_size,
 
 
     t->regs = prepare_initial_user_stack(img.entry, (void *)task_kstack_top(t),
-                                         stk.rsp, argc, stk.argv_va);
+                                         stk.initial_sp, argc, stk.argv_va);
     t->exit_code = 0;
 
 
@@ -1339,8 +1329,8 @@ int task_exec_replace(mm_t *mm_new, uint64_t entry, uint64_t user_rsp,
     patch_frame_for_exec(frame, entry, user_rsp);
     if (regs)
     {
-        regs->rdi = (uint64_t)argc;
-        regs->rsi = argv_va;
+        regs->arg0 = (uint64_t)argc;
+        regs->arg1 = argv_va;
     }
 
     if (old && old != mm_new)

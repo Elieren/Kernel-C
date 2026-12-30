@@ -26,4 +26,7 @@ void timer_init(uint32_t frequency);
 /* Задержка опросом PIT, без тиков и прерываний (panic) */
 void timer_poll_delay_ms(uint32_t ms);
 
+/* Подтвердить прерывание таймера (PIC EOI). */
+void arch_timer_irq_ack(void);
+
 #endif

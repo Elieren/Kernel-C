@@ -1,6 +1,4 @@
-#include <asm/io.h>
 #include "timer.h"
-#include <asm/pic.h>
 #include "clock/clock.h"
 #include "kernel/sched/multitask/multitask.h"
 #include "drivers/sound/sound.h"
@@ -19,7 +17,7 @@ void wait(uint32_t delay_seconds)
         return;
 
     /* при IF=0 (panic) тики не идут: считаем опросом PIT */
-    if (!(save_flags() & 0x200))
+    if (!arch_irqs_enabled())
     {
         timer_poll_delay_ms(delay_seconds * 1000u);
         return;
@@ -201,7 +199,7 @@ void timer_tick(void)
     ide_wake_waiter();
 
     /* Отправляем EOI PIC перед возможным переключением контекста */
-    pic_send_eoi(0);
+    arch_timer_irq_ack();
 }
 
 void init_timer(uint32_t frequency)

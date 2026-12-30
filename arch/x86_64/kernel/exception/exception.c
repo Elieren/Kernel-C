@@ -22,15 +22,6 @@
 #define DR6_BS (1ULL << 14)
 #define DR6_RESET 0xFFFF0FF0ULL
 
-/* Биты кода ошибки #PF */
-#define PF_P (1ULL << 0)
-#define PF_W (1ULL << 1)
-#define PF_U (1ULL << 2)
-#define PF_RSVD (1ULL << 3)
-#define PF_I (1ULL << 4)
-#define PF_PK (1ULL << 5)
-#define PF_SS (1ULL << 6)
-#define PF_SGX (1ULL << 15)
 
 /* Port B: причина NMI и сброс защёлок */
 #define NMI_REASON_PORT 0x61
@@ -157,13 +148,13 @@ static void exc_log_page_fault(const exception_frame_t *f, uint64_t cr2)
 
     kformat(buf, sizeof(buf), "[exception]   #PF: cr2=0x%llX %s, %s, %s%s%s%s%s%s\n",
             (unsigned long long)cr2,
-            (e & PF_P) ? "protection violation" : "page not present",
-            (e & PF_I) ? "instruction fetch" : (e & PF_W) ? "write" : "read",
-            (e & PF_U) ? "user access" : "kernel access",
-            (e & PF_RSVD) ? ", reserved bit set" : "",
-            (e & PF_PK) ? ", protection key" : "",
-            (e & PF_SS) ? ", shadow stack" : "",
-            (e & PF_SGX) ? ", SGX" : "",
+            (e & PF_ERR_P) ? "protection violation" : "page not present",
+            (e & PF_ERR_I) ? "instruction fetch" : (e & PF_ERR_W) ? "write" : "read",
+            (e & PF_ERR_U) ? "user access" : "kernel access",
+            (e & PF_ERR_RSVD) ? ", reserved bit set" : "",
+            (e & PF_ERR_PK) ? ", protection key" : "",
+            (e & PF_ERR_SS) ? ", shadow stack" : "",
+            (e & PF_ERR_SGX) ? ", SGX" : "",
             "");
     exc_puts(buf);
 }
@@ -431,7 +422,16 @@ static void handle_page_fault(exception_frame_t *f)
 
         if (mm)
         {
-            int rc = mm_handle_fault(mm, cr2, f->error_code);
+            uint64_t flags = 0;
+            if (f->error_code & PF_ERR_P)
+                flags |= FAULT_F_PRESENT;
+            if (f->error_code & PF_ERR_W)
+                flags |= FAULT_F_WRITE;
+            if (f->error_code & PF_ERR_U)
+                flags |= FAULT_F_USER;
+            if (f->error_code & PF_ERR_I)
+                flags |= FAULT_F_EXEC;
+            int rc = mm_handle_fault(mm, cr2, flags);
             if (rc == FAULT_RESOLVED)
                 return;               /* iretq повторит инструкцию */
             exc_fault(f, rc, detail);  /* SEGV или BUS */
@@ -446,7 +446,7 @@ void exception_dispatch(exception_frame_t *f)
 {
     /* Кадр возврата в ring 3 с неканоническим/ядерным RSP: iretq может дать
        #GP уже в ring 0 и повесить ядро. Убиваем задачу здесь, пока GS ядра. */
-    if (f && (f->cs & 3) == 3 && !user_rsp_ok(f->rsp))
+    if (exception_frame_bad(f))
     {
         exc_kill_user(f, EXIT_SIGSEGV, "non-canonical/kernel user RSP");
         return;

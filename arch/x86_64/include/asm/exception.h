@@ -3,6 +3,16 @@
 
 #include <stdint.h>
 
+/* Биты кода ошибки #PF (x86). */
+#define PF_ERR_P     (1ULL << 0)  /* 0 — страницы нет, 1 — нарушение прав  */
+#define PF_ERR_W     (1ULL << 1)  /* 1 — запись                            */
+#define PF_ERR_U     (1ULL << 2)  /* 1 — доступ из ring-3                  */
+#define PF_ERR_RSVD  (1ULL << 3)  /* зарезервированный бит в PTE/таблице   */
+#define PF_ERR_I     (1ULL << 4)  /* 1 — выборка инструкции                */
+#define PF_ERR_PK    (1ULL << 5)  /* protection key                        */
+#define PF_ERR_SS    (1ULL << 6)  /* shadow stack                          */
+#define PF_ERR_SGX   (1ULL << 15) /* SGX                                   */
+
 /* Коды завершения задачи, убитой исключением (-SIGxxx) */
 #define EXIT_SIGILL (-4)   /* #UD */
 #define EXIT_SIGTRAP (-5)  /* #DB, #BP */
@@ -64,5 +74,16 @@ static inline int user_rsp_ok(uint64_t rsp)
 
 /* Аварийно завершить user-задачу при плохом кадре iretq (из asm, до swapgs). */
 void user_bad_frame_exit(void);
+
+/* Проверка кадра возврата в ring 3: неканонический/ядерный RSP. */
+static inline int exception_frame_bad(const exception_frame_t *f)
+{
+    return f && (f->cs & 3) == 3 && !user_rsp_ok(f->rsp);
+}
+
+static inline int syscall_frame_bad(const syscall_iret_frame_t *f)
+{
+    return f && (f->cs & 3) == 3 && !user_rsp_ok(f->rsp);
+}
 
 #endif

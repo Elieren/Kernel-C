@@ -15,4 +15,10 @@ typedef Elf64_Half Elf_Half;
 typedef Elf64_Word Elf_Word;
 typedef Elf64_Xword Elf_Xword;
 
+/* Начальный RSP нового образа по ABI: ниже выровненной границы на 8. */
+static inline uint64_t arch_elf_initial_sp(uint64_t sp)
+{
+    return (sp & ~0xFULL) - 8;
+}
+
 #endif // ARCH_X86_64_ELF_H

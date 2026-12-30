@@ -142,7 +142,6 @@ static bool acpi_rsdp_range_ok(const boot_info_t *bi, uint64_t addr, uint64_t le
     if (!bi || len == 0 || addr > UINT64_MAX - len)
         return false;
 
-#if defined(__x86_64__) || defined(__i386__)
     if (bi->rsdp_copy && addr == bi->rsdp_copy)
     {
         if (len > RSDP_COPY_MAX)
@@ -153,7 +152,6 @@ static bool acpi_rsdp_range_ok(const boot_info_t *bi, uint64_t addr, uint64_t le
             return false;
         return dmap_phys_mapped(addr, len);
     }
-#endif
     return acpi_table_range_ok(bi, addr, len);
 }
 

@@ -5,6 +5,7 @@
 #include <stddef.h>
 #include <stdbool.h>
 #include "mm/pmm/pmm.h"
+#include <asm/barrier.h>
 
 
 #define DMA_ZONE_MASK   PMM_ZONE_MASK_DMA32
@@ -33,6 +34,5 @@ static inline bool dma_addr_ok_32(uint64_t addr, size_t size)
     return addr != 0 && addr + size >= addr && addr + size <= PMM_DMA32_LIMIT;
 }
 
-#define dma_wmb() __asm__ volatile("" ::: "memory")
 
 #endif /* MM_DMA_H */

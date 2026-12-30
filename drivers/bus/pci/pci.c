@@ -1,12 +1,9 @@
 #include "pci.h"
-#include <asm/io.h>
+#include <asm/pci.h>
 #include "mm/malloc/malloc.h"
 #include "lib/graphics/formatting/formatting.h"
 #include <string.h>
 #include <stdint.h>
-
-#define CONFIG_ADDRESS_PORT 0xCF8
-#define CONFIG_DATA_PORT 0xCFC
 
 static pci_device_t *g_pci_devices = NULL;
 static int g_pci_dev_count = 0;
@@ -28,41 +25,16 @@ static void ensure_capacity(void)
     }
 }
 
-/* Формирование 32-битного адреса конфигурации (Mechanism #1) */
-static uint32_t pci_conf_addr(uint8_t bus, uint8_t device, uint8_t function, uint8_t offset)
-{
-    return (uint32_t)((1u << 31) |
-                      ((uint32_t)bus << 16) |
-                      ((uint32_t)device << 11) |
-                      ((uint32_t)function << 8) |
-                      (offset & 0xFC));
-}
-
-/* Чтение / запись конфигурационного пространства */
-static uint32_t pci_config_read32(uint8_t bus, uint8_t device, uint8_t function, uint8_t offset)
-{
-    uint32_t addr = pci_conf_addr(bus, device, function, offset);
-    io_write32(CONFIG_ADDRESS_PORT, addr);
-    return io_read32(CONFIG_DATA_PORT);
-}
-
-static void pci_config_write32(uint8_t bus, uint8_t device, uint8_t function, uint8_t offset, uint32_t value)
-{
-    uint32_t addr = pci_conf_addr(bus, device, function, offset);
-    io_write32(CONFIG_ADDRESS_PORT, addr);
-    io_write32(CONFIG_DATA_PORT, value);
-}
-
 static uint16_t pci_config_read16(uint8_t bus, uint8_t device, uint8_t function, uint8_t offset)
 {
-    uint32_t v = pci_config_read32(bus, device, function, offset & 0xFC);
+    uint32_t v = arch_pci_config_read32(bus, device, function, offset & 0xFC);
     int shift = (offset & 2) * 8;
     return (uint16_t)((v >> shift) & 0xFFFF);
 }
 
 static uint8_t pci_config_read8(uint8_t bus, uint8_t device, uint8_t function, uint8_t offset)
 {
-    uint32_t v = pci_config_read32(bus, device, function, offset & 0xFC);
+    uint32_t v = arch_pci_config_read32(bus, device, function, offset & 0xFC);
     int shift = (offset & 3) * 8;
     return (uint8_t)((v >> shift) & 0xFF);
 }
@@ -82,7 +54,7 @@ static void pci_probe_bars(pci_device_t *dev)
     uint16_t cmd_saved = cmd;
     cmd &= ~(1u << 0); /* I/O Space */
     cmd &= ~(1u << 1); /* Memory Space */
-    pci_config_write32(dev->bus, dev->device, dev->function, 0x04, (uint32_t)cmd);
+    arch_pci_config_write32(dev->bus, dev->device, dev->function, 0x04, (uint32_t)cmd);
 
     for (int i = 0; i < 6; ++i)
     {
@@ -91,7 +63,7 @@ static void pci_probe_bars(pci_device_t *dev)
         dev->bar_is_io[i] = 0;
 
         uint8_t off = 0x10 + i * 4;
-        uint32_t orig = pci_config_read32(dev->bus, dev->device, dev->function, off);
+        uint32_t orig = arch_pci_config_read32(dev->bus, dev->device, dev->function, off);
         if (orig == 0)
         {
             continue;
@@ -102,8 +74,8 @@ static void pci_probe_bars(pci_device_t *dev)
         {
             /* I/O Space */
             dev->bar_is_io[i] = 1;
-            pci_config_write32(dev->bus, dev->device, dev->function, off, 0xFFFFFFFF);
-            uint32_t val = pci_config_read32(dev->bus, dev->device, dev->function, off);
+            arch_pci_config_write32(dev->bus, dev->device, dev->function, off, 0xFFFFFFFF);
+            uint32_t val = arch_pci_config_read32(dev->bus, dev->device, dev->function, off);
             uint32_t mask = val & 0xFFFFFFFC;
             uint32_t size = (~mask) + 1;
             if (size == 0)
@@ -112,7 +84,7 @@ static void pci_probe_bars(pci_device_t *dev)
             }
             dev->bar_size[i] = (uint64_t)size;
             dev->bar_addr[i] = (uint64_t)(orig & 0xFFFFFFFC);
-            pci_config_write32(dev->bus, dev->device, dev->function, off, orig);
+            arch_pci_config_write32(dev->bus, dev->device, dev->function, off, orig);
         }
         else
         {
@@ -121,15 +93,15 @@ static void pci_probe_bars(pci_device_t *dev)
             if (type == 0x2)
             {
                 /* 64-bit BAR: consumes two entries */
-                uint32_t orig_hi = pci_config_read32(dev->bus, dev->device, dev->function, off + 4);
+                uint32_t orig_hi = arch_pci_config_read32(dev->bus, dev->device, dev->function, off + 4);
                 uint64_t full_orig = ((uint64_t)orig_hi << 32) | (orig & 0xFFFFFFF0);
 
                 /* write all ones to both */
-                pci_config_write32(dev->bus, dev->device, dev->function, off, 0xFFFFFFFF);
-                pci_config_write32(dev->bus, dev->device, dev->function, off + 4, 0xFFFFFFFF);
+                arch_pci_config_write32(dev->bus, dev->device, dev->function, off, 0xFFFFFFFF);
+                arch_pci_config_write32(dev->bus, dev->device, dev->function, off + 4, 0xFFFFFFFF);
 
-                uint32_t val_lo = pci_config_read32(dev->bus, dev->device, dev->function, off) & 0xFFFFFFF0;
-                uint32_t val_hi = pci_config_read32(dev->bus, dev->device, dev->function, off + 4);
+                uint32_t val_lo = arch_pci_config_read32(dev->bus, dev->device, dev->function, off) & 0xFFFFFFF0;
+                uint32_t val_hi = arch_pci_config_read32(dev->bus, dev->device, dev->function, off + 4);
 
                 uint64_t mask = ((uint64_t)val_hi << 32) | val_lo;
                 uint64_t size = (~mask) + 1;
@@ -137,8 +109,8 @@ static void pci_probe_bars(pci_device_t *dev)
                 dev->bar_addr[i] = full_orig;
 
                 /* restore original low/high */
-                pci_config_write32(dev->bus, dev->device, dev->function, off, (uint32_t)(full_orig & 0xFFFFFFFF));
-                pci_config_write32(dev->bus, dev->device, dev->function, off + 4, (uint32_t)(full_orig >> 32));
+                arch_pci_config_write32(dev->bus, dev->device, dev->function, off, (uint32_t)(full_orig & 0xFFFFFFFF));
+                arch_pci_config_write32(dev->bus, dev->device, dev->function, off + 4, (uint32_t)(full_orig >> 32));
 
                 /* отметим следующий BAR как пропущенный (занят 64-bit) */
                 ++i;
@@ -146,20 +118,20 @@ static void pci_probe_bars(pci_device_t *dev)
             else
             {
                 /* 32-bit memory BAR */
-                pci_config_write32(dev->bus, dev->device, dev->function, off, 0xFFFFFFFF);
-                uint32_t val = pci_config_read32(dev->bus, dev->device, dev->function, off);
+                arch_pci_config_write32(dev->bus, dev->device, dev->function, off, 0xFFFFFFFF);
+                uint32_t val = arch_pci_config_read32(dev->bus, dev->device, dev->function, off);
                 uint32_t mask = val & 0xFFFFFFF0;
                 uint32_t size = (~mask) + 1;
                 dev->bar_size[i] = (uint64_t)size;
                 dev->bar_addr[i] = (uint64_t)(orig & 0xFFFFFFF0);
                 /* restore */
-                pci_config_write32(dev->bus, dev->device, dev->function, off, orig);
+                arch_pci_config_write32(dev->bus, dev->device, dev->function, off, orig);
             }
         }
     }
 
     /* восстановим Command Register */
-    pci_config_write32(dev->bus, dev->device, dev->function, 0x04, (uint32_t)cmd_saved);
+    arch_pci_config_write32(dev->bus, dev->device, dev->function, 0x04, (uint32_t)cmd_saved);
 }
 
 /* Обрабатываем одну функцию устройства */
@@ -177,7 +149,7 @@ static void pci_check_function(uint8_t bus, uint8_t device, uint8_t function)
     dev.vendor_id = vendor;
     dev.device_id = pci_config_read16(bus, device, function, 0x02);
 
-    uint32_t reg = pci_config_read32(bus, device, function, 0x08);
+    uint32_t reg = arch_pci_config_read32(bus, device, function, 0x08);
     dev.class_code = (reg >> 24) & 0xFF;
     dev.subclass = (reg >> 16) & 0xFF;
     dev.prog_if = (reg >> 8) & 0xFF;
@@ -287,5 +259,5 @@ void pci_enable_device(const pci_device_t *dev, bool io, bool mem, bool bus_mast
     if (bus_master)
         cmd |= (1u << 2);
     /* Status (старшие 16 бит) — write-1-to-clear, пишем туда нули */
-    pci_config_write32(dev->bus, dev->device, dev->function, 0x04, (uint32_t)cmd);
+    arch_pci_config_write32(dev->bus, dev->device, dev->function, 0x04, (uint32_t)cmd);
 }

@@ -164,3 +164,35 @@ void init_task_switching(void)
 {
     tss_init();
 }
+
+int arch_task_frame_ok(const uint64_t *regs)
+{
+    if (!regs)
+        return 0;
+
+    uint64_t rip = regs[17];
+    uint64_t cs = regs[18];
+    uint64_t ursp = regs[20];
+
+    /* ядро и user-образы лежат выше 1 MiB; RIP ниже — мусор (iretq уйдёт на 0x3) */
+    if (rip < 0x100000ULL)
+        return 0;
+    if (cs != KERNEL_CS && cs != USER_CS)
+        return 0;
+    if ((cs & 3) == 3 && !user_rsp_ok(ursp))
+        return 0;
+    return 1;
+}
+
+int arch_task_frame_is_user(const uint64_t *regs)
+{
+    return regs && (regs[18] & 3) == 3;
+}
+
+void arch_sched_cpu_init(void)
+{
+    /* TSS для всех ядер, AP загрузят свои при старте */
+    for (uint32_t i = 0; i < MAX_TSS; i++)
+        tss_init_cpu(i);
+    tss_load_for_cpu(0);
+}

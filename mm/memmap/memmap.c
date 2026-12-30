@@ -2,7 +2,6 @@
 #include "mm/memmap/memmap.h"
 #include <string.h>
 #include "mm/layout.h"
-#include "arch/x86_64/boot/mb2/mb2.h"
 
 extern char _kernel_start[];
 extern char _kernel_end[];
@@ -15,12 +14,12 @@ static boot_mem_region_t g_work[MEMMAP_WORK_MAX];
 /* байты USABLE, вырезанные резервом, и номинальные размеры диапазонов */
 static uint64_t g_resv_low_bytes = 0;
 static uint64_t g_resv_kernel_bytes = 0;
-static uint64_t g_resv_mb2_bytes = 0;
+static uint64_t g_resv_bootinfo_bytes = 0;
 static uint64_t g_resv_modules_bytes = 0;
 static uint64_t g_resv_fb_bytes = 0;
 static uint64_t g_resv_low_nom = 0;
 static uint64_t g_resv_kernel_nom = 0;
-static uint64_t g_resv_mb2_nom = 0;
+static uint64_t g_resv_bootinfo_nom = 0;
 static uint64_t g_resv_modules_nom = 0;
 static uint64_t g_resv_fb_nom = 0;
 static uint64_t g_usable_before_reserves = 0;
@@ -37,25 +36,6 @@ static inline uint64_t align_up(uint64_t x, uint64_t a)
 {
     return (x + (a - 1)) & ~(a - 1);
 }
-
-/* тип записи MB2 -> BOOT_MEM_* */
-static uint32_t map_mb2_type(uint32_t raw)
-{
-    switch (raw)
-    {
-    case MB2_MMAP_TYPE_AVAILABLE:
-        return BOOT_MEM_USABLE;
-    case MB2_MMAP_TYPE_ACPI_RECLAIM:
-        return BOOT_MEM_ACPI;
-    case MB2_MMAP_TYPE_ACPI_NVS:
-        return BOOT_MEM_ACPI_NVS;
-    case MB2_MMAP_TYPE_BAD:
-        return BOOT_MEM_BAD;
-    default:
-        return BOOT_MEM_RESERVED;
-    }
-}
-
 
 /* тип куска под резервом: usable -> new_type, остальные не меняются */
 static uint32_t reserve_type(uint32_t cur, uint32_t new_type)
@@ -350,18 +330,18 @@ void memmap_reserve_kernel(boot_info_t *bi)
     g_resv_kernel_bytes = before - usable_sum(bi);
 }
 
-void memmap_reserve_mb2(boot_info_t *bi, uint64_t addr, uint64_t size)
+void memmap_reserve_bootinfo(boot_info_t *bi, uint64_t addr, uint64_t size)
 {
     if (addr == 0 || size == 0)
         return;
 
     uint64_t before = usable_sum(bi);
     memmap_reserve_range(bi, addr, size, BOOT_MEM_RESERVED);
-    g_resv_mb2_nom = size;
-    g_resv_mb2_bytes = before - usable_sum(bi);
+    g_resv_bootinfo_nom = size;
+    g_resv_bootinfo_bytes = before - usable_sum(bi);
 }
 
-void memmap_reserve_modules(boot_info_t *bi, const mb2_module_t *m, uint32_t n)
+void memmap_reserve_modules(boot_info_t *bi, const boot_module_t *m, uint32_t n)
 {
     if (!bi || !m)
         return;
@@ -428,9 +408,11 @@ static uint32_t add_candidate(boot_mem_region_t *arr, uint32_t n,
 }
 
 int memmap_build(boot_info_t *out,
-                 const mb2_mmap_rec_t *raw, uint32_t raw_count,
-                 const mb2_module_t *mods, uint32_t mod_count,
-                 uint64_t mb2_addr, uint64_t mb2_size)
+                 const boot_mmap_rec_t *raw, uint32_t raw_count,
+                 const boot_module_t *mods, uint32_t mod_count,
+                 bool meminfo_present, uint32_t mem_lower_kib,
+                 uint32_t mem_upper_kib,
+                 uint64_t bootinfo_addr, uint64_t bootinfo_size)
 {
     if (!out)
         return 0;
@@ -444,12 +426,12 @@ int memmap_build(boot_info_t *out,
 
     g_resv_low_bytes = 0;
     g_resv_kernel_bytes = 0;
-    g_resv_mb2_bytes = 0;
+    g_resv_bootinfo_bytes = 0;
     g_resv_modules_bytes = 0;
     g_resv_fb_bytes = 0;
     g_resv_low_nom = 0;
     g_resv_kernel_nom = 0;
-    g_resv_mb2_nom = 0;
+    g_resv_bootinfo_nom = 0;
     g_resv_modules_nom = 0;
     g_resv_fb_nom = 0;
     g_usable_before_reserves = 0;
@@ -460,7 +442,7 @@ int memmap_build(boot_info_t *out,
 
     if (raw && raw_count > 0)
     {
-        /* сырые записи MB2 -> кандидаты */
+        /* сырые записи карты загрузчика -> кандидаты */
         for (uint32_t i = 0; i < raw_count; i++)
         {
             if (raw[i].len == 0)
@@ -469,23 +451,20 @@ int memmap_build(boot_info_t *out,
             uint64_t end = base + raw[i].len;
             if (end < base)
                 end = ~0ULL;
-            n = add_candidate(g_work, n, base, end,
-                              map_mb2_type(raw[i].type), raw[i].type);
+            n = add_candidate(g_work, n, base, end, raw[i].type, raw[i].raw);
         }
     }
     else
     {
-        /* тега 6 нет — карта по basic meminfo */
-        uint32_t lo = 0, hi = 0;
-
+        /* тега карты памяти нет — карта по basic meminfo */
         g_fallback_used = true;
-        if (get_meminfo(&lo, &hi))
+        if (meminfo_present)
         {
-            if (lo)
-                n = add_candidate(g_work, n, 0, (uint64_t)lo * 1024, BOOT_MEM_USABLE, 0);
-            if (hi)
+            if (mem_lower_kib)
+                n = add_candidate(g_work, n, 0, (uint64_t)mem_lower_kib * 1024, BOOT_MEM_USABLE, 0);
+            if (mem_upper_kib)
                 n = add_candidate(g_work, n, MEMMAP_LOW_RESERVED,
-                                  MEMMAP_LOW_RESERVED + (uint64_t)hi * 1024,
+                                  MEMMAP_LOW_RESERVED + (uint64_t)mem_upper_kib * 1024,
                                   BOOT_MEM_USABLE, 0);
         }
     }
@@ -502,11 +481,11 @@ int memmap_build(boot_info_t *out,
         out->regions[i] = g_work[i];
     out->region_count = (n > BOOT_MAX_REGIONS) ? BOOT_MAX_REGIONS : n;
 
-    /* резервы: низ 1 МиБ, ядро, MB2, модули, fb */
+    /* резервы: низ 1 МиБ, ядро, структура загрузчика, модули, fb */
     g_usable_before_reserves = usable_sum(out);
     memmap_reserve_low_memory(out);
     memmap_reserve_kernel(out);
-    memmap_reserve_mb2(out, mb2_addr, mb2_size);
+    memmap_reserve_bootinfo(out, bootinfo_addr, bootinfo_size);
     memmap_reserve_modules(out, mods, mod_count);
     reserve_framebuffer(out);
 
@@ -577,7 +556,7 @@ int memmap_build(boot_info_t *out,
     out->usable_count = usable;
     out->total_memory = out->usable_bytes; /* совместимость */
     out->max_phys_addr = align_up(ram_top, MEMMAP_PAGE_SIZE);
-    out->memmap_from_mb2 = !g_fallback_used;
+    out->memmap_from_loader = !g_fallback_used;
 
     return (int)usable;
 }

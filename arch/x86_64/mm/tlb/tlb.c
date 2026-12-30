@@ -243,7 +243,7 @@ void tlb_flush_mm(mm_t *mm, uint64_t va, size_t size)
 
         int by_bit = (cpu < 64) && ((mask & (1ULL << cpu)) != 0);
         int by_root = mm && __atomic_load_n(&g_active_root[cpu], __ATOMIC_SEQ_CST)
-                                 == mm->pml4_pa;
+                                 == mm->pt_root_pa;
 
         g_target[cpu] = (by_bit || by_root) ? 1 : 0;
     }

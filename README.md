@@ -163,7 +163,7 @@ make image
 - Creates a fresh 100MB `fs_test.img`
 - Partitions it with `fdisk` (single FAT16 partition)
 - Formats the partition as FAT16 via `mkfs.fat`
-- Mounts it, copies over the compiled apps (`apps/*/main.elf`), the kernel (`build/boot/kernel.elf`), and `autorun.rc`
+- Mounts it, copies over the compiled apps (`apps/*/main.elf`), the kernel (`build/kernel.elf`), and `autorun.rc`
 - Generates `boot/grub/grub.cfg` with a multiboot2 entry for the kernel
 - Installs GRUB (`i386-pc`, BIOS boot) onto the image via `grub-install`
 - Unmounts the image and detaches the loop device

@@ -23,6 +23,7 @@
 
 #include <asm/cpu.h>
 #include <asm/exception.h>
+#include <asm/syscall_regs.h>
 #include "lib/sync/spinlock/spinlock.h"
 
 /* Команду без '/' ищем в каталогах из /boot_d/path.rc, без него — в /bin */
@@ -245,20 +246,20 @@ uintptr_t syscall_handler(const struct syscall_regs *regs,
 
     /* Возврат через iretq в ring 3 с неканоническим RSP может дать #GP в
        ring 0. Такой кадр не отдаём пользователю — завершаем задачу. */
-    if ((f->cs & 3) == 3 && !user_rsp_ok(f->rsp))
+    if (syscall_frame_bad(f))
         user_bad_frame_exit();
 
     /* Syscall-путь не реентерабелен (консоль): вход в ядро сериализуется BKL,
      * вытеснение на время вызова запрещено. Файловые syscall'ы идут мимо BKL. */
     /* task_exit() и task_stop(self) не возвращаются и навсегда оставили бы BKL
      * занятым. У них свой g_sched_lock — выполняем до захвата BKL. */
-    switch ((uint32_t)regs->rax)
+    switch ((uint32_t)regs->nr)
     {
     case SYSCALL_TASK_EXIT:
-        task_exit((int)regs->rdi);
+        task_exit((int)regs->arg0);
         return 0;
     case SYSCALL_TASK_STOP:
-        return (uintptr_t)task_stop((int)regs->rdi);
+        return (uintptr_t)task_stop((int)regs->arg0);
     case SYSCALL_WAIT_IRQ:
         /* до BKL: со спящим BKL остальные ядра встанут на спинлоке */
         task_kill_defer_begin();
@@ -274,10 +275,10 @@ uintptr_t syscall_handler(const struct syscall_regs *regs,
         /* wait спит (task_wait_irq), поэтому до BKL. */
         task_kill_defer_begin();
         int st = 0;
-        long rc = task_wait((int)regs->rdi, &st);
-        if (rc > 0 && regs->rsi)
+        long rc = task_wait((int)regs->arg0, &st);
+        if (rc > 0 && regs->arg1)
         {
-            if (copy_to_user((void *)(uintptr_t)regs->rsi, &st, sizeof(st)))
+            if (copy_to_user((void *)(uintptr_t)regs->arg1, &st, sizeof(st)))
                 rc = (long)SYS_ERR;
         }
         task_kill_defer_end();
@@ -304,7 +305,7 @@ uintptr_t syscall_handler(const struct syscall_regs *regs,
     }
 
     uintptr_t result;
-    if (syscall_is_fs((uint32_t)regs->rax))
+    if (syscall_is_fs((uint32_t)regs->nr))
     {
         task_kill_defer_begin();
         result = syscall_dispatch(regs, f);
@@ -324,10 +325,10 @@ static uintptr_t sys_exec(const struct syscall_regs *regs,
 {
     char cmd[1024];
 
-    if (!f || !regs->rdi)
+    if (!f || !regs->arg0)
         return SYS_ERR;
 
-    if (strncpy_from_user(cmd, (const char *)(uintptr_t)regs->rdi,
+    if (strncpy_from_user(cmd, (const char *)(uintptr_t)regs->arg0,
                           sizeof(cmd)) < 0)
         return SYS_ERR;
 
@@ -380,7 +381,7 @@ static uintptr_t sys_exec(const struct syscall_regs *regs,
 
     free(file);
 
-    if (task_exec_replace(mm_new, img.entry, stk.rsp, argc, stk.argv_va,
+    if (task_exec_replace(mm_new, img.entry, stk.initial_sp, argc, stk.argv_va,
                           (struct syscall_regs *)regs, f) != 0)
     {
         mm_unref(mm_new);
@@ -394,24 +395,24 @@ static uintptr_t syscall_dispatch(const struct syscall_regs *regs,
                                   syscall_iret_frame_t *f)
 {
     (void)f;
-    switch ((uint32_t)regs->rax)
+    switch ((uint32_t)regs->nr)
     {
     case SYSCALL_MALLOC:
     {
 
         task_t *cur = get_current_task();
         mm_t *mm = task_mm(cur);
-        if (!mm || !task_pml4(cur))
+        if (!mm || !task_pt_root(cur))
             return 0;
-        return (uintptr_t)sys_malloc_vma(mm, (uint64_t)regs->rdi);
+        return (uintptr_t)sys_malloc_vma(mm, (uint64_t)regs->arg0);
     }
 
     case SYSCALL_FREE:
     {
         task_t *cur = get_current_task();
         mm_t *mm = task_mm(cur);
-        if (mm && (uint64_t)regs->rdi)
-            (void)sys_free_vma(mm, (uint64_t)regs->rdi);
+        if (mm && (uint64_t)regs->arg0)
+            (void)sys_free_vma(mm, (uint64_t)regs->arg0);
         return 0;
     }
 
@@ -419,43 +420,43 @@ static uintptr_t syscall_dispatch(const struct syscall_regs *regs,
     {
         task_t *cur = get_current_task();
         mm_t *mm = task_mm(cur);
-        if (!mm || !task_pml4(cur))
+        if (!mm || !task_pt_root(cur))
             return 0;
-        return (uintptr_t)sys_realloc_vma(mm, (uint64_t)regs->rdi,
-                                          (uint64_t)regs->rsi);
+        return (uintptr_t)sys_realloc_vma(mm, (uint64_t)regs->arg0,
+                                          (uint64_t)regs->arg1);
     }
 
 
     case SYSCALL_BRK:
 
-        return (uintptr_t)sys_brk(task_mm(get_current_task()), (uint64_t)regs->rdi);
+        return (uintptr_t)sys_brk(task_mm(get_current_task()), (uint64_t)regs->arg0);
 
     case SYSCALL_MMAP:
 
         return (uintptr_t)sys_mmap(task_mm(get_current_task()),
-                                   (uint64_t)regs->rdi, (uint64_t)regs->rsi,
-                                   (uint64_t)regs->rdx);
+                                   (uint64_t)regs->arg0, (uint64_t)regs->arg1,
+                                   (uint64_t)regs->arg2);
 
     case SYSCALL_MUNMAP:
 
         return (uintptr_t)sys_munmap(task_mm(get_current_task()),
-                                     (uint64_t)regs->rdi, (uint64_t)regs->rsi);
+                                     (uint64_t)regs->arg0, (uint64_t)regs->arg1);
 
     case SYSCALL_MPROTECT:
 
         return (uintptr_t)sys_mprotect(task_mm(get_current_task()),
-                                       (uint64_t)regs->rdi, (uint64_t)regs->rsi,
-                                       (uint64_t)regs->rdx);
+                                       (uint64_t)regs->arg0, (uint64_t)regs->arg1,
+                                       (uint64_t)regs->arg2);
 
     case SYSCALL_MM_INFO:
     {
-        if (regs->rdi)
+        if (regs->arg0)
         {
             mm_info_t st;
             memset(&st, 0, sizeof(st)); /* байты выравнивания уходят в ring 3 */
             if (mm_get_info(task_mm(get_current_task()), &st) != 0)
                 return SYS_ERR;
-            if (copy_to_user((void *)(uintptr_t)regs->rdi, &st, sizeof(st)))
+            if (copy_to_user((void *)(uintptr_t)regs->arg0, &st, sizeof(st)))
                 return SYS_ERR;
         }
         return 0;
@@ -463,23 +464,23 @@ static uintptr_t syscall_dispatch(const struct syscall_regs *regs,
 
 
     case SYSCALL_KMALLOC_STATS:
-        if (regs->rdi)
+        if (regs->arg0)
         {
             kmalloc_stats_t st;
             memset(&st, 0, sizeof(st));
             get_kmalloc_stats(&st);
-            if (copy_to_user((void *)(uintptr_t)regs->rdi, &st, sizeof(st)))
+            if (copy_to_user((void *)(uintptr_t)regs->arg0, &st, sizeof(st)))
                 return SYS_ERR;
         }
         return 0;
 
     case SYSCALL_PMM_STATS:
-        if (regs->rdi)
+        if (regs->arg0)
         {
             pmm_stats_t st;
             memset(&st, 0, sizeof(st));
             pmm_get_public_stats(&st);
-            if (copy_to_user((void *)(uintptr_t)regs->rdi, &st, sizeof(st)))
+            if (copy_to_user((void *)(uintptr_t)regs->arg0, &st, sizeof(st)))
                 return SYS_ERR;
         }
         return 0;
@@ -495,17 +496,17 @@ static uintptr_t syscall_dispatch(const struct syscall_regs *regs,
     case SYSCALL_TASK_CREATE:
     {
         char path[PATH_MAX_K];
-        if (!upath_copy(regs->rdi, path, sizeof(path)))
+        if (!upath_copy(regs->arg0, path, sizeof(path)))
             return SYS_ERR;
         return load_and_run_program(path);
     }
 
     case SYSCALL_TASK_LIST:
     {
-        size_t max = (size_t)regs->rsi;
+        size_t max = (size_t)regs->arg1;
         if (max > 256)
             max = 256;
-        if (!regs->rdi || max == 0)
+        if (!regs->arg0 || max == 0)
             return 0;
 
         size_t bytes = max * sizeof(task_info_t);
@@ -515,7 +516,7 @@ static uintptr_t syscall_dispatch(const struct syscall_regs *regs,
         memset(buf, 0, bytes);
 
         int n = task_list(buf, max);
-        int rc = copy_to_user((void *)(uintptr_t)regs->rdi, buf,
+        int rc = copy_to_user((void *)(uintptr_t)regs->arg0, buf,
                               (size_t)n * sizeof(task_info_t))
                      ? SYS_ERR
                      : (uintptr_t)n;
@@ -524,15 +525,15 @@ static uintptr_t syscall_dispatch(const struct syscall_regs *regs,
     }
 
     case SYSCALL_TASK_STOP:
-        return (uintptr_t)task_stop((int)regs->rdi);
+        return (uintptr_t)task_stop((int)regs->arg0);
 
 
     case SYSCALL_PROC_LIST:
     {
-        size_t max = (size_t)regs->rsi;
+        size_t max = (size_t)regs->arg1;
         if (max > 256)
             max = 256;
-        if (!regs->rdi || max == 0)
+        if (!regs->arg0 || max == 0)
             return 0;
 
         proc_info_t *buf = malloc(max * sizeof(proc_info_t));
@@ -542,7 +543,7 @@ static uintptr_t syscall_dispatch(const struct syscall_regs *regs,
         memset(buf, 0, max * sizeof(proc_info_t));
 
         int n = task_proc_list(buf, max);
-        uintptr_t rc = copy_to_user((void *)(uintptr_t)regs->rdi, buf,
+        uintptr_t rc = copy_to_user((void *)(uintptr_t)regs->arg0, buf,
                                     (size_t)n * sizeof(proc_info_t))
                            ? SYS_ERR
                            : (uintptr_t)n;
@@ -553,11 +554,11 @@ static uintptr_t syscall_dispatch(const struct syscall_regs *regs,
     case SYSCALL_VMA_LIST:
     {
 
-        int pid = (int)regs->rdi;
-        size_t max = (size_t)regs->rdx;
+        int pid = (int)regs->arg0;
+        size_t max = (size_t)regs->arg2;
         if (max > 256)
             max = 256;
-        if (!regs->rsi || max == 0)
+        if (!regs->arg1 || max == 0)
             return 0;
 
         vma_info_t *buf = malloc(max * sizeof(vma_info_t));
@@ -572,7 +573,7 @@ static uintptr_t syscall_dispatch(const struct syscall_regs *regs,
             free(buf);
             return SYS_ERR;
         }
-        uintptr_t rc = copy_to_user((void *)(uintptr_t)regs->rsi, buf,
+        uintptr_t rc = copy_to_user((void *)(uintptr_t)regs->arg1, buf,
                                     (size_t)n * sizeof(vma_info_t))
                            ? SYS_ERR
                            : (uintptr_t)n;
@@ -585,61 +586,61 @@ static uintptr_t syscall_dispatch(const struct syscall_regs *regs,
         return 0;
 
     case SYSCALL_TASK_EXIT:
-        task_exit((int)regs->rdi);
+        task_exit((int)regs->arg0);
         return 0;
 
     case SYSCALL_TASK_IS_ALIVE:
-        return task_is_alive((int)regs->rdi);
+        return task_is_alive((int)regs->arg0);
 
     case SYSCALL_SET_FOREGROUND:
-        task_set_foreground((int)regs->rdi);
+        task_set_foreground((int)regs->arg0);
         return 0;
 
     case THROW_AN_EXCEPTION:
     {
         char s[KPRINT_BUFFER_SIZE];
-        if (strncpy_from_user(s, (const char *)(uintptr_t)regs->rsi, sizeof(s)) < 0)
+        if (strncpy_from_user(s, (const char *)(uintptr_t)regs->arg1, sizeof(s)) < 0)
             return SYS_ERR;
-        return kprint((uint8_t)regs->rdi, "%s", s);
+        return kprint((uint8_t)regs->arg0, "%s", s);
     }
 
     case SYSCALL_GFX_DRAW_POINT:
-        video_draw_point((uint32_t)regs->rdi, (uint32_t)regs->rsi, (uint32_t)regs->rdx);
+        video_draw_point((uint32_t)regs->arg0, (uint32_t)regs->arg1, (uint32_t)regs->arg2);
         return 0;
 
     case SYSCALL_GFX_DRAW_LINE:
-        video_draw_line(gfx_coord(regs->rdi), gfx_coord(regs->rsi), gfx_coord(regs->rdx),
-                        gfx_coord(regs->r10), (uint32_t)regs->r8);
+        video_draw_line(gfx_coord(regs->arg0), gfx_coord(regs->arg1), gfx_coord(regs->arg2),
+                        gfx_coord(regs->arg3), (uint32_t)regs->arg4);
         return 0;
 
     case SYSCALL_GFX_DRAW_CIRCLE:
-        video_draw_circle(gfx_coord(regs->rdi), gfx_coord(regs->rsi),
-                          gfx_coord(regs->rdx), (uint32_t)regs->r10);
+        video_draw_circle(gfx_coord(regs->arg0), gfx_coord(regs->arg1),
+                          gfx_coord(regs->arg2), (uint32_t)regs->arg3);
         return 0;
 
     case SYSCALL_GFX_FILL_CIRCLE:
-        video_fill_circle(gfx_coord(regs->rdi), gfx_coord(regs->rsi),
-                          gfx_coord(regs->rdx), (uint32_t)regs->r10);
+        video_fill_circle(gfx_coord(regs->arg0), gfx_coord(regs->arg1),
+                          gfx_coord(regs->arg2), (uint32_t)regs->arg3);
         return 0;
 
     case SYSCALL_GFX_DRAW_RECT:
-        video_draw_rect(gfx_coord(regs->rdi), gfx_coord(regs->rsi), gfx_coord(regs->rdx),
-                        gfx_coord(regs->r10), (uint32_t)regs->r8);
+        video_draw_rect(gfx_coord(regs->arg0), gfx_coord(regs->arg1), gfx_coord(regs->arg2),
+                        gfx_coord(regs->arg3), (uint32_t)regs->arg4);
         return 0;
 
     case SYSCALL_GFX_FILL_RECT:
-        video_fill_rect(gfx_coord(regs->rdi), gfx_coord(regs->rsi), gfx_coord(regs->rdx),
-                        gfx_coord(regs->r10), (uint32_t)regs->r8);
+        video_fill_rect(gfx_coord(regs->arg0), gfx_coord(regs->arg1), gfx_coord(regs->arg2),
+                        gfx_coord(regs->arg3), (uint32_t)regs->arg4);
         return 0;
 
     case SYSCALL_GFX_CLEAR:
-        video_clear((uint32_t)regs->rdi);
+        video_clear((uint32_t)regs->arg0);
         return 0;
 
     case SYSCALL_CHDIR:
     {
         char p[PATH_MAX_K];
-        if (!upath_copy(regs->rdi, p, sizeof(p)))
+        if (!upath_copy(regs->arg0, p, sizeof(p)))
             return VFS_ERR_INVAL;
         return vfs_chdir(p);
     }
@@ -648,7 +649,7 @@ static uintptr_t syscall_dispatch(const struct syscall_regs *regs,
     {
         /* vfs_getcwd() пишет в буфер ядра, затем copy_to_user. */
         char p[PATH_MAX_K];
-        size_t size = (size_t)regs->rsi;
+        size_t size = (size_t)regs->arg1;
         if (size > sizeof(p))
             size = sizeof(p);
         if (size == 0)
@@ -656,7 +657,7 @@ static uintptr_t syscall_dispatch(const struct syscall_regs *regs,
         int n = vfs_getcwd(p, size);
         if (n < 0)
             return n;
-        return copy_to_user((void *)(uintptr_t)regs->rdi, p, (size_t)n + 1)
+        return copy_to_user((void *)(uintptr_t)regs->arg0, p, (size_t)n + 1)
                    ? VFS_ERR_INVAL
                    : n;
     }
@@ -664,34 +665,34 @@ static uintptr_t syscall_dispatch(const struct syscall_regs *regs,
     case SYSCALL_OPEN:
     {
         char p[PATH_MAX_K];
-        if (!upath_copy(regs->rdi, p, sizeof(p)))
+        if (!upath_copy(regs->arg0, p, sizeof(p)))
             return VFS_ERR_INVAL;
-        return vfs_open(p, (int)regs->rsi);
+        return vfs_open(p, (int)regs->arg1);
     }
 
     case SYSCALL_CLOSE:
-        return vfs_close((int)regs->rdi);
+        return vfs_close((int)regs->arg0);
 
     case SYSCALL_READ:
-        return user_read_chunks((int)regs->rdi, regs->rsi, (size_t)regs->rdx);
+        return user_read_chunks((int)regs->arg0, regs->arg1, (size_t)regs->arg2);
 
     case SYSCALL_WRITE:
-        return user_write_chunks((int)regs->rdi, regs->rsi, (size_t)regs->rdx);
+        return user_write_chunks((int)regs->arg0, regs->arg1, (size_t)regs->arg2);
 
     case SYSCALL_LSEEK:
-        return vfs_lseek((int)regs->rdi, (long)regs->rsi, (int)regs->rdx);
+        return vfs_lseek((int)regs->arg0, (long)regs->arg1, (int)regs->arg2);
 
     case SYSCALL_IOCTL:
-        return vfs_ioctl((int)regs->rdi, (uint32_t)regs->rsi, regs->rdx);
+        return vfs_ioctl((int)regs->arg0, (uint32_t)regs->arg1, regs->arg2);
 
     case SYSCALL_READDIR:
     {
         /* vfs_readdir() пишет в структуру ядра, затем copy_to_user. */
         vfs_dirent_t d;
-        int rc = vfs_readdir((int)regs->rdi, &d);
+        int rc = vfs_readdir((int)regs->arg0, &d);
         if (rc <= 0)
             return rc;
-        return copy_to_user((void *)(uintptr_t)regs->rsi, &d, sizeof(d))
+        return copy_to_user((void *)(uintptr_t)regs->arg1, &d, sizeof(d))
                    ? VFS_ERR_INVAL
                    : rc;
     }
@@ -699,7 +700,7 @@ static uintptr_t syscall_dispatch(const struct syscall_regs *regs,
     case SYSCALL_UNLINK:
     {
         char p[PATH_MAX_K];
-        if (!upath_copy(regs->rdi, p, sizeof(p)))
+        if (!upath_copy(regs->arg0, p, sizeof(p)))
             return VFS_ERR_INVAL;
         return vfs_unlink(p);
     }
@@ -707,7 +708,7 @@ static uintptr_t syscall_dispatch(const struct syscall_regs *regs,
     case SYSCALL_MKDIR:
     {
         char p[PATH_MAX_K];
-        if (!upath_copy(regs->rdi, p, sizeof(p)))
+        if (!upath_copy(regs->arg0, p, sizeof(p)))
             return VFS_ERR_INVAL;
         return vfs_mkdir(p);
     }
@@ -716,14 +717,14 @@ static uintptr_t syscall_dispatch(const struct syscall_regs *regs,
     {
         /* vfs_stat() пишет в структуру ядра, затем copy_to_user. */
         char p[PATH_MAX_K];
-        if (!upath_copy(regs->rdi, p, sizeof(p)))
+        if (!upath_copy(regs->arg0, p, sizeof(p)))
             return VFS_ERR_INVAL;
         vfs_stat_t st;
         memset(&st, 0, sizeof(st));
         int rc = vfs_stat(p, &st);
         if (rc != VFS_OK)
             return rc;
-        return copy_to_user((void *)(uintptr_t)regs->rsi, &st, sizeof(st))
+        return copy_to_user((void *)(uintptr_t)regs->arg1, &st, sizeof(st))
                    ? VFS_ERR_INVAL
                    : VFS_OK;
     }

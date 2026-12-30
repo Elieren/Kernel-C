@@ -3,6 +3,8 @@
 # =============================================================================
 
 DRIVERS_C_SRCS := \
+	arch/x86_64/drivers/block/ide/ide.c \
+	arch/x86_64/drivers/bus/pci/pci_config.c \
 	arch/x86_64/drivers/input/keyboard/ps2_keyboard.c \
 	arch/x86_64/drivers/input/mouse/ps2_mouse.c \
 	arch/x86_64/drivers/sound/ac97/ac97.c \

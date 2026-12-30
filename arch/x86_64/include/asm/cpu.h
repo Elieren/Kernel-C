@@ -173,4 +173,10 @@ static inline void restore_flags(unsigned long flags)
     __asm__ volatile("push %0; popfq" ::"r"(flags) : "memory", "cc");
 }
 
+/* Разрешены ли прерывания (RFLAGS.IF) на текущем ядре. */
+static inline bool arch_irqs_enabled(void)
+{
+    return (save_flags() & (1UL << 9)) != 0;
+}
+
 #endif

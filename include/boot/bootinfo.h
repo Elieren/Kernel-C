@@ -3,9 +3,34 @@
 
 #include <stdint.h>
 #include <stdbool.h>
-#include "arch/x86_64/boot/mb2/mb2.h"
+#define BOOT_MAX_REGIONS 128
 
-#define BOOT_MAX_REGIONS MB2_MAX_MMAP_ENTRIES
+/* Информация о фреймбуфере (общий формат загрузчика). */
+typedef struct
+{
+    uint64_t addr;   /* физический адрес начала фреймбуфера */
+    uint32_t pitch;  /* количество байт в одной строке (0, если неизвестно) */
+    uint32_t width;  /* ширина экрана в пикселях */
+    uint32_t height; /* высота экрана в пикселях */
+    uint8_t bpp;     /* количество бит на пиксель (0, если неизвестно) */
+    uint8_t fb_type; /* тип фреймбуфера (например, RGB = 1, текстовый = 2 и т.п.) */
+} framebuffer_info_t;
+
+/* Запись карты памяти загрузчика (тип уже переведён в BOOT_MEM_*). */
+typedef struct
+{
+    uint64_t addr;
+    uint64_t len;
+    uint32_t type; /* BOOT_MEM_* */
+    uint32_t raw;  /* исходный тип записи загрузчика */
+} boot_mmap_rec_t;
+
+/* Загруженный модуль загрузчика (физические адреса). */
+typedef struct
+{
+    uint64_t start;
+    uint64_t end;
+} boot_module_t;
 
 #define BOOT_MEM_USABLE 0   /* отдаём pmm */
 #define BOOT_MEM_RESERVED 1 /* нельзя трогать */
@@ -19,7 +44,7 @@ typedef struct
     uint64_t base; /* физический адрес */
     uint64_t size; /* размер */
     uint32_t type; /* BOOT_MEM_* */
-    uint32_t raw;  /* исходный тип MB2 */
+    uint32_t raw;  /* исходный тип записи загрузчика */
 } boot_mem_region_t;
 
 // Полная информация о загрузке
@@ -30,16 +55,14 @@ typedef struct
     uint64_t usable_bytes;  /* сумма размеров usable-регионов */
     uint64_t max_phys_addr; /* 1 + максимальный физический адрес */
     uint64_t rsdp_addr;     /* физический адрес RSDP */
-#if defined(__x86_64__) || defined(__i386__)
-    uint64_t rsdp_copy; /* адрес копии RSDP в .bss */
-#endif
+    uint64_t rsdp_copy;     /* адрес копии RSDP в .bss */
     char cmdline[256];                           /* командная строка загрузчика */
     boot_mem_region_t regions[BOOT_MAX_REGIONS]; /* отсортированы по base */
     uint32_t region_count;
     uint32_t usable_count;
-    uint32_t boot_magic;  /* EAX от загрузчика (Multiboot magic) */
-    bool memmap_from_mb2; /* карта из тега 6, а не fallback */
-    bool mb2_valid;       /* magic == MB2 и структура MBI прошла проверку */
+    uint32_t boot_magic;     /* EAX от загрузчика (Multiboot magic) */
+    bool memmap_from_loader; /* карта из тега карты памяти, а не fallback */
+    bool loader_valid;       /* структура загрузочной информации прошла проверку */
 } boot_info_t;
 
 // Функция, которую реализует каждая архитектура
@@ -49,6 +72,10 @@ boot_info_t *arch_parse_boot_info(uint64_t boot_addr, uint32_t boot_magic);
 boot_info_t *get_boot_info(void);
 
 #define FB_TYPE_RGB 1
+
+/* Размер фреймбуфера в байтах (с округлением, для резерва памяти). */
+uint64_t fb_calc_size(const framebuffer_info_t *fb);
+
 
 /* Настоящий линейный фреймбуфер: не EGA-текст 0xB8000, глубина — как умеет драйвер */
 static inline bool fb_is_linear(const framebuffer_info_t *fb)

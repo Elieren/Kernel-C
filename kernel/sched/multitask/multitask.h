@@ -83,9 +83,9 @@ static inline mm_t *task_mm(const task_t *t)
     return t ? t->mm : NULL;
 }
 
-static inline uint64_t *task_pml4(const task_t *t)
+static inline uint64_t *task_pt_root(const task_t *t)
 {
-    return (t && t->mm) ? t->mm->pml4 : NULL;
+    return (t && t->mm) ? t->mm->pt_root : NULL;
 }
 
 typedef struct task_info

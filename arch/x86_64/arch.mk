@@ -31,6 +31,7 @@ ARCH_C_SRCS := \
 	arch/x86_64/irqchip/ioapic.c \
 	arch/x86_64/irqchip/lapic.c \
 	arch/x86_64/kernel/smp/smp.c \
+	arch/x86_64/kernel/setup/setup.c \
 	arch/x86_64/kernel/sched/multitask.c \
 	arch/x86_64/kernel/fpu/fpu.c \
 	arch/x86_64/kernel/exception/exception.c \
@@ -40,6 +41,11 @@ ARCH_C_SRCS := \
 	arch/x86_64/kernel/panic/panic.c \
 	arch/x86_64/kernel/time/timer.c \
 	arch/x86_64/kernel/time/rtc.c \
+	arch/x86_64/mm/dmap/dmap.c \
+	arch/x86_64/mm/kmap.c \
+	arch/x86_64/mm/mmio.c \
+	arch/x86_64/mm/uaccess.c \
+	arch/x86_64/mm/extable.c \
 	arch/x86_64/mm/paging/paging.c \
 	arch/x86_64/mm/tlb/tlb.c
 

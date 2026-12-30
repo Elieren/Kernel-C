@@ -108,17 +108,8 @@ _Static_assert(VMA_INFO_NONE == 0x4u, "ABI: VMA_INFO_NONE must stay 0x4");
 _Static_assert((VMA_INFO_NONE & (VMA_INFO_W | VMA_INFO_X)) == 0,
                "ABI: VMA_INFO_NONE must not overlap prot W/X bits");
 
-/* Сохранённые регистры isr80 (первые 7 полей). */
-struct syscall_regs
-{
-    uint64_t rax;
-    uint64_t rdi;
-    uint64_t rsi;
-    uint64_t rdx;
-    uint64_t r10;
-    uint64_t r8;
-    uint64_t r9;
-};
+/* Определение struct syscall_regs — в asm/syscall_regs.h (только для ядра). */
+struct syscall_regs;
 
 /* Питание */
 #define SYSCALL_POWER_OFF 100

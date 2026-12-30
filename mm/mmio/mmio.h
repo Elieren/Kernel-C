@@ -1,7 +1,7 @@
 #ifndef MM_MMIO_H
 #define MM_MMIO_H
 
-/* Окно MMIO: PML4[448..479], U/S=0, NX; атрибуты UC/WT/WB/WC (PAT[4]=WC). */
+/* Окно MMIO: только supervisor, NX; атрибуты UC/WT/WB/WC (PAT[4]=WC). */
 
 #include <stdint.h>
 #include <stddef.h>

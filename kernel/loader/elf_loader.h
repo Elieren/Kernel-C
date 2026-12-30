@@ -48,7 +48,7 @@ typedef struct
 
 typedef struct
 {
-    uint64_t rsp;       // начальный RSP (ABI: (sp & ~0xF) - 8)
+    uint64_t initial_sp; // начальный RSP (ABI: (sp & ~0xF) - 8)
     uint64_t argv_va;   // user VA массива argv[] (argv[argc] == NULL)
     uint64_t stack_lo;  // низ ЗАМАПЛЕННОЙ части стека
     uint64_t stack_hi;  // вершина стека (USER_TOP)

@@ -70,7 +70,7 @@ static uint32_t seg_prot(const Elf_Phdr *ph)
 int elf_load_into_mm(mm_t *mm, const void *file_data, size_t file_size,
                      elf_mm_image_t *out)
 {
-    if (!mm || !mm->pml4 || !file_data || !out)
+    if (!mm || !mm->pt_root || !file_data || !out)
         return ELF_ERR_TOO_SMALL;
 
     const Elf_Ehdr *eh = (const Elf_Ehdr *)file_data;
@@ -179,13 +179,13 @@ int elf_load_into_mm(mm_t *mm, const void *file_data, size_t file_size,
                        (const uint8_t *)file_data + ph->p_offset + seg_off, n);
             }
 
-            if (paging_get_user_page(mm->pml4, va, NULL, NULL))
+            if (paging_get_user_page(mm->pt_root, va, NULL, NULL))
             {
                 pmm_free_pages(pa, 0);
                 return ELF_ERR_BAD_SEGMENT;
             }
 
-            if (!paging_set_user_page(mm->pml4, va, pa, prot))
+            if (!paging_set_user_page(mm->pt_root, va, pa, prot))
             {
                 pmm_free_pages(pa, 0);
                 return ELF_ERR_BAD_SEGMENT;
@@ -214,7 +214,7 @@ int elf_load_into_mm(mm_t *mm, const void *file_data, size_t file_size,
 
 int elf_load_stack(mm_t *mm, char *const *argv, int argc, elf_stack_t *out)
 {
-    if (!mm || !mm->pml4 || !out || argc < 0 || argc > ELF_MAX_ARGC)
+    if (!mm || !mm->pt_root || !out || argc < 0 || argc > ELF_MAX_ARGC)
         return ELF_ERR_BAD_SEGMENT;
     if (argc > 0 && !argv)
         return ELF_ERR_BAD_SEGMENT;
@@ -233,7 +233,7 @@ int elf_load_stack(mm_t *mm, char *const *argv, int argc, elf_stack_t *out)
         if (!pa)
             return ELF_ERR_NO_MEMORY;
 
-        if (!paging_set_user_page(mm->pml4, va, pa, VMA_W))
+        if (!paging_set_user_page(mm->pt_root, va, pa, VMA_W))
         {
             pmm_free_pages(pa, 0);
             return ELF_ERR_BAD_SEGMENT;
@@ -295,11 +295,11 @@ int elf_load_stack(mm_t *mm, char *const *argv, int argc, elf_stack_t *out)
     }
 
 
-    uint64_t rsp = (sp & ~0xFULL) - 8;
+    uint64_t rsp = arch_elf_initial_sp(sp);
     if (rsp < mapped_lo || rsp >= argv_va)
         return ELF_ERR_OVERFLOW;
 
-    out->rsp = rsp;
+    out->initial_sp = rsp;
     out->argv_va = argv_va;
     out->stack_lo = mapped_lo;
     out->stack_hi = USER_TOP;

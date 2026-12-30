@@ -1,12 +1,9 @@
 /* kernel.c */
 #include <stdint.h>
-#include "drivers/input/keyboard/keyboard.h"
-#include "drivers/input/mouse/mouse.h"
-#include <asm/io.h>
-#include <asm/idt.h>
-#include "kernel/time/timer.h"
+#include <stdbool.h>
+#include <asm/setup.h>
+#include <asm/cpu.h>
 #include "kernel/time/clock/clock.h"
-#include "kernel/syscall/syscall.h"
 #include "mm/malloc/malloc.h"
 #include "mm/memblock/memblock.h"
 #include "mm/layout.h"
@@ -14,37 +11,21 @@
 #include "mm/dmap/dmap.h"
 #include "mm/mmio/mmio.h"
 #include "mm/vmalloc/vmalloc.h"
-#include "mm/mm_struct.h"
-#include "mm/fault.h"
-#include "lib/string/string.h"
-#include "kernel/power/power.h"
+#include "lib/graphics/formatting/formatting.h"
 #include "kernel/sched/multitask/multitask.h"
 #include "kernel/sched/tasks/tasks.h"
 #include "fs/fat16/fs.h"
 #include <boot/bootinfo.h>
-#include "mm/memmap/memmap.h"
-#include "lib/graphics/formatting/formatting.h"
-#include "drivers/video/video.h"
-#include "lib/graphics/glyphs/english_glyph.h"
 #include "drivers/block/ide/ide.h"
 #include "drivers/bus/pci/pci.h"
-#include "drivers/sound/sound.h"
 #include "drivers/serial/serial.h"
+#include "drivers/video/video.h"
+#include "drivers/sound/sound.h"
+#include "drivers/input/keyboard/keyboard.h"
+#include "drivers/input/mouse/mouse.h"
 #include "kernel/panic/panic.h"
-#include <asm/cpu.h>
 #include "mm/paging/paging.h"
-#include "mm/vmalloc/vmalloc.h"
-#include <asm/tss.h>
-#include <asm/acpi.h>
-#include <asm/smp.h>
-#include <asm/lapic.h>
-#include <asm/ioapic.h>
-#include <asm/mce.h>
 
-/* символы из link.ld */
-extern char _kernel_start[];
-extern char _kernel_end[];
-extern uint32_t boot_nx_support; /* kernel.asm: 1, если CPU умеет NX */
 volatile bool graphics_mode = false;
 
 /* Первый чанк кучи: 2 МиБ из pmm, дальше куча растёт чанками. */
@@ -55,16 +36,6 @@ volatile bool graphics_mode = false;
 // OPS
 // ============================================================================
 
-#if defined(__x86_64__) || defined(__i386__)
-extern void ps2_keyboard_register(void);
-extern void ps2_mouse_register(void);
-extern void pcs_register(void);
-extern void ac97_register(void);
-extern void vga_register(void);
-extern void gfx_register(void);
-extern void uart16550_driver_init(void);
-#endif
-
 static void serial_banner(const char *s)
 {
     serial_write_string(1, s);
@@ -73,72 +44,26 @@ static void serial_banner(const char *s)
 /*-------------------------------------------------------------
     Основная функция ядра
 -------------------------------------------------------------*/
-void kmain(uint64_t mb2_addr, uint32_t boot_magic)
+void kmain(uint64_t boot_addr, uint32_t boot_magic)
 {
-    /* Стек BSP обязан быть в higher-half или direct map. */
-    {
-        uint64_t rsp;
-        __asm__ volatile("mov %%rsp, %0" : "=r"(rsp));
-        if (!is_kernel_image_addr(rsp) && !is_direct_map_addr(rsp))
-            panic("KM0IN_LOW_RSP", true, false);
-    }
+    arch_setup_check_boot_rsp();
 
     /* Инициализация прерываний и таймера */
     init_system_clock();
-#if defined(__x86_64__) || defined(__i386__)
-    idt_install();
-    init_timer(1000);
-    io_write8(0x21, 0xF8); // маска прерываний PIC1
-    io_write8(0xA1, 0xEF); // маска прерываний PIC2
-#endif
+    arch_setup_early();
 
-    uart16550_driver_init();
     if (serial_init(1, 115200))
         serial_write_string(1, "[serial] ready\n");
     for (uint16_t port = 2; port <= 4; port++)
         serial_init(port, 115200);
 
-    boot_info_t *info = arch_parse_boot_info(mb2_addr, boot_magic);
+    boot_info_t *info = arch_parse_boot_info(boot_addr, boot_magic);
 
+    arch_setup_check_kernel_entry((const void *)kmain);
 
-    {
-        uint64_t rsp;
-        __asm__ volatile("mov %%rsp, %0" : "=r"(rsp));
+    arch_setup_check_bootinfo(info);
 
-        if (!is_kernel_addr(rsp) || !is_kernel_addr((uint64_t)(uintptr_t)&kmain))
-            panic("KMAIN_LOW_ADDR", true, false);
-    }
-
-
-    if (!info || !info->mb2_valid || info->boot_magic != MULTIBOOT2_BOOTLOADER_MAGIC)
-    {
-        char b[160];
-
-        if (info && info->boot_magic == MULTIBOOT1_BOOTLOADER_MAGIC)
-            kformat(b, sizeof(b),
-                    "[boot] FATAL: Multiboot1 (0x%X) is not supported; need Multiboot2 (0x%X)\n",
-                    (unsigned)info->boot_magic, (unsigned)MULTIBOOT2_BOOTLOADER_MAGIC);
-        else if (info && info->boot_magic == MULTIBOOT2_BOOTLOADER_MAGIC)
-            kformat(b, sizeof(b),
-                    "[boot] FATAL: invalid/malformed Multiboot2 info (rejected by validator)\n");
-        else
-            kformat(b, sizeof(b),
-                    "[boot] FATAL: unsupported boot info magic=0x%X (need Multiboot2 0x%X)\n",
-                    (unsigned)(info ? info->boot_magic : 0u),
-                    (unsigned)MULTIBOOT2_BOOTLOADER_MAGIC);
-        serial_banner(b);
-
-        for (;;)
-        {
-            halt();
-        }
-    }
-
-#if defined(__x86_64__) || defined(__i386__)
-    /* после serial: старые записи банков MCA сначала пишутся в лог */
-    mce_init_cpu();
-#endif
-
+    arch_setup_mce_cpu();
 
     if (info->usable_count == 0 || info->usable_bytes == 0)
     {
@@ -171,24 +96,7 @@ void kmain(uint64_t mb2_addr, uint32_t boot_magic)
     /* W^X образа ядра: 4-КиБ листы по секциям link.ld. */
     paging_wx_init();
 
-    {
-        char buf[128];
-
-        /* boot_nx_support — в .boot.data, только через direct map. */
-        uint32_t nx_cpuid = *(volatile uint32_t *)phys_to_virt(virt_to_phys(&boot_nx_support));
-
-        kformat(buf, sizeof(buf),
-                "[paging] NX: cpuid=%u efer_nxe=%u usable=%u\n",
-                (unsigned)(nx_cpuid ? 1u : 0u),
-                (unsigned)(paging_nx_enabled() ? 1u : 0u),
-                (unsigned)(paging_nx_usable() ? 1u : 0u));
-        serial_banner(buf);
-
-        if (!nx_cpuid || !paging_nx_supported())
-            serial_banner("[paging] WARNING: CPU has no NX\n");
-        else if (!paging_nx_enabled())
-            serial_banner("[paging] WARNING: EFER.NXE is clear, NX not used\n");
-    }
+    arch_setup_report_nx();
 
     {
         uint64_t heap0 = pmm_alloc_pages(HEAP_INITIAL_ORDER, PMM_ZONE_MASK_KERNEL_PHYS);
@@ -201,7 +109,7 @@ void kmain(uint64_t mb2_addr, uint32_t boot_magic)
 
     vmalloc_init();
 
-    tss_ist_guarded_init();
+    arch_setup_ist_guarded();
 
     /* Регистрация видеодрайвера на основе наличия framebuffer */
     bool fb_ok = fb_is_linear(&info->fb);
@@ -209,7 +117,7 @@ void kmain(uint64_t mb2_addr, uint32_t boot_magic)
     if (fb_ok)
     {
         /* Framebuffer доступен - используем графический драйвер */
-        gfx_register();
+        arch_setup_video_register(true);
         graphics_mode = true;
 
         char vbuf[48];
@@ -220,9 +128,8 @@ void kmain(uint64_t mb2_addr, uint32_t boot_magic)
     else
     {
         /* Framebuffer недоступен - используем текстовый режим VGA */
-        vga_register();
+        arch_setup_video_register(false);
     }
-
 
     /* Инициализация видео */
     video_init();
@@ -242,12 +149,10 @@ void kmain(uint64_t mb2_addr, uint32_t boot_magic)
 
     pci_init();
 
-    pcs_register();
-    ac97_register();
+    arch_setup_sound_register();
     sound_init(); /* после pci_init(): AC'97 ищется на PCI */
 
-    ps2_keyboard_register();
-    ps2_mouse_register();
+    arch_setup_input_register();
 
     if (keyboard_init())
     {
@@ -274,30 +179,7 @@ void kmain(uint64_t mb2_addr, uint32_t boot_magic)
         panic("FILESYSTEM_NOT_FOUND", true, false);
     }
 
-    /* SMP: найти ядра (ACPI MADT) и поднять их. IDT уже загружена, куча работает,
-     * прерывания ещё запрещены, чтобы тик не начал планировать до готовности AP. */
-    acpi_init(info, info->rsdp_addr);
-    acpi_dump_to_serial();
-
-    /* I/O APIC — до первой user-задачи (MMIO в user-таблицы страниц) */
-    if (ioapic_init())
-    {
-        char buf[64];
-        kformat(buf, sizeof(buf), "[ioapic] ready (%u controller(s))\n", (unsigned)acpi_get_info()->ioapic_count);
-        serial_banner(buf);
-    }
-    else
-    {
-        serial_banner("[ioapic] not available -> IRQ14 via 8259 (BSP only)\n");
-    }
-
-    uint32_t cpus = smp_init();
-    {
-        char buf[64];
-        kformat(buf, sizeof(buf), "[smp] started: %u cpu(s)\n", (unsigned)cpus);
-        serial_banner(buf);
-        smp_dump_to_serial();
-    }
+    arch_setup_smp(info);
 
     /* Диск на IRQ14 — до первых задач и до sti */
     if (ide_irq_enable(IDE_CHANNEL_PRIMARY) == IDE_OK)
@@ -318,7 +200,7 @@ void kmain(uint64_t mb2_addr, uint32_t boot_magic)
         if (!serial_is_ready(port))
             continue;
 
-        unsigned irq = (port & 1) ? 4 : 3;
+        unsigned irq = arch_serial_irq_line(port);
         const char *route = serial_irq_enable(port);
         char buf[64];
         if (route)

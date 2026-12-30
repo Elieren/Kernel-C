@@ -1,4 +1,4 @@
-#include "ide.h"
+#include "drivers/block/ide/ide.h"
 #include <asm/io.h>
 #include <asm/pic.h>
 #include <asm/cpu.h>

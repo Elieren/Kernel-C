@@ -20,8 +20,8 @@ typedef struct mm_struct mm_t;
 
 struct mm_struct
 {
-    uint64_t *pml4;               /* корень таблиц задачи (VA ядра, pool_alloc) */
-    uint64_t  pml4_pa;            /* virt_to_phys(pml4) для CR3/TLB */
+    uint64_t *pt_root;               /* корень таблиц задачи (VA ядра, pool_alloc) */
+    uint64_t  pt_root_pa;            /* virt_to_phys(pt_root) для CR3/TLB */
 
     struct vma *vma;              /* отсортированный массив VMA (malloc) */
     uint32_t    nr_vma;
@@ -43,10 +43,10 @@ struct mm_struct
 };
 
 
-/* Пустой mm: pml4 из pool_alloc, массив VMA из malloc. */
+/* Пустой mm: pt_root из pool_alloc, массив VMA из malloc. */
 mm_t *mm_create(void);
 
-/* VMA + user-страницы + pml4; только при refcount == 0. */
+/* VMA + user-страницы + pt_root; только при refcount == 0. */
 void  mm_destroy(mm_t *mm);
 
 /* ++refcount / --refcount (0 -> mm_destroy). */
@@ -56,7 +56,7 @@ void  mm_unref(mm_t *mm);
 /* Клон mm для fork: страницы общие, запись — CoW. Вызывающий держит mm_lock. */
 mm_t *mm_dup(mm_t *parent);
 
-/* NULL -> CR3 ядра; иначе pml4 задачи. */
+/* NULL -> CR3 ядра; иначе pt_root задачи. */
 void  mm_switch(mm_t *mm);
 
 /* Отметить mm активным/неактивным на текущем CPU (бит в cpumask). */
@@ -84,6 +84,6 @@ void *mm_kva(const mm_t *mm, uint64_t va);
 int   mm_copy_va(mm_t *mm, uint64_t dst, uint64_t src, size_t n);
 
 
-/* Хелперы task_mm()/task_pml4() — в multitask.h. */
+/* Хелперы task_mm()/task_pt_root() — в multitask.h. */
 
 #endif /* MM_MM_STRUCT_H */

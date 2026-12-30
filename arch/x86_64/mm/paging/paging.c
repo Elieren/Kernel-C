@@ -1,5 +1,6 @@
 #include "mm/paging/paging.h"
 #include "mm/layout.h"
+#include <asm/pgtable.h>
 #include "mm/pmm/pmm.h"
 #include <stdint.h>
 #include <stddef.h>
@@ -127,7 +128,7 @@ void paging_init(uint64_t total_phys_mem)
 }
 
 
-uint64_t paging_kernel_cr3(void)
+uint64_t paging_kernel_root_pa(void)
 {
     return kernel_cr3 & PTE_ADDR;
 }
