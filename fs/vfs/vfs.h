@@ -42,6 +42,10 @@ typedef struct vfs_ops
     int (*stat)(const char *path, vfs_stat_t *out);
     int (*mkdir)(const char *path);
     int (*unlink)(const char *path);
+    int (*getattr)(const char *path, uint8_t *attr);
+    int (*setattr)(const char *path, uint8_t attr, uint8_t mask);
+    /* канонический путь внутри точки монтирования (для getcwd после chdir) */
+    int (*realpath)(const char *path, char *out, size_t size);
     /* непустой файл целиком в буфер из malloc (+ '\0'); NULL — ошибка */
     void *(*load)(const char *path, size_t *size);
 } vfs_ops_t;
@@ -60,6 +64,8 @@ int vfs_readdir(int fd, vfs_dirent_t *out);
 int vfs_stat(const char *path, vfs_stat_t *out);
 int vfs_mkdir(const char *path);
 int vfs_unlink(const char *path);
+int vfs_getattr(const char *path, uint8_t *attr);
+int vfs_setattr(const char *path, uint8_t attr, uint8_t mask);
 int vfs_chdir(const char *path);
 int vfs_getcwd(char *buf, size_t size);
 

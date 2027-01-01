@@ -178,6 +178,8 @@ void kmain(uint64_t boot_addr, uint32_t boot_magic)
     {
         panic("FILESYSTEM_NOT_FOUND", true, false);
     }
+    if (fs_volume_was_dirty())
+        serial_banner("[fat16] volume was not cleanly unmounted: run fsck/chkdsk\n");
 
     arch_setup_smp(info);
 

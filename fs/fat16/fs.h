@@ -6,8 +6,20 @@
 #include <stddef.h>
 #include "drivers/block/ide/ide.h"
 
-#define FS_NAME_MAX 255
-#define FS_EXT_MAX 64
+/* 255 символов UTF-16 -> до 765 байт UTF-8 + NUL. */
+#define FS_NAME_MAX 766
+#define FS_EXT_MAX 766
+
+/* Атрибуты DIR_Attr; FS_ATTR_SETTABLE_MASK — изменяемые биты. */
+#ifndef FS_ATTR_READ_ONLY
+#define FS_ATTR_READ_ONLY 0x01u
+#define FS_ATTR_HIDDEN 0x02u
+#define FS_ATTR_SYSTEM 0x04u
+#define FS_ATTR_VOLUME_ID 0x08u
+#define FS_ATTR_DIRECTORY 0x10u
+#define FS_ATTR_ARCHIVE 0x20u
+#define FS_ATTR_SETTABLE_MASK (FS_ATTR_READ_ONLY | FS_ATTR_HIDDEN | FS_ATTR_SYSTEM | FS_ATTR_ARCHIVE)
+#endif
 #define FS_MAX_ENTRIES 2048 // файлы + каталоги
 
 /* Индекс корневого каталога в таблице записей */
@@ -32,7 +44,8 @@
 #define FS_ERR_NOT_INITIALIZED -9 // файловая система не инициализирована
 #define FS_ERR_DISK_TOO_SMALL -10 // диск не позволяет построить корректный том FAT16 (мало/слишком много кластеров)
 #define FS_ERR_BUSY -11           // файл редактирует другая задача
-#define FS_ERR_BAD_NAME -12       // имя не в формате 8.3 (длинных имён нет)
+#define FS_ERR_BAD_NAME -12       // недопустимое имя файла/каталога
+#define FS_ERR_ACCESS -13         // запись/удаление запрещены (read-only)
 
 #define FS_NO_WRITER 0ULL // файл никто не редактирует (claim-токен описания)
 
@@ -70,8 +83,11 @@ int fs_format_mbr(ide_disk_t *disk, uint32_t partition_start_lba);
 /* Синхронизация (запись кэшированных данных на диск). Остальные fs_* звать только из fs_call() */
 int fs_sync(void);
 
-/* Последний fs_sync() перед выключением: после него запросы не обслуживаются */
+/* Финальный sync: помечает том чистым, дальше запросов нет. */
 int fs_shutdown(void);
+
+/* 1 — том был грязным при монтировании (нужен fsck). */
+int fs_volume_was_dirty(void);
 
 /* Создать директорию с именем name в каталоге parent (индекс). Возвращает индекс новой записи или -1 при ошибке */
 int fs_mkdir(const char *name, int parent);
@@ -108,6 +124,10 @@ int fs_build_path(int idx, char *buf, size_t size);
 /* Занять файл на запись по токену описания и освободить его. */
 int fs_claim(int id, uint64_t token);
 void fs_unclaim(int id, uint64_t token);
+
+/* get возвращает DIR_Attr; set применяет (attr & mask) к FS_ATTR_SETTABLE_MASK. */
+int fs_get_attr(int id);
+int fs_set_attr(int id, uint8_t attr, uint8_t mask);
 
 long fs_size(int id);
 long fs_read_at(int id, uint32_t off, void *buf, size_t n);

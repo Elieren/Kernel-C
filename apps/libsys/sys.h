@@ -61,6 +61,8 @@ static inline int sys_readdir(int fd, vfs_dirent_t *de) { return SYS2(SYSCALL_RE
 static inline int sys_unlink(const char *path) { return SYS1(SYSCALL_UNLINK, path); }
 static inline int sys_mkdir(const char *path) { return SYS1(SYSCALL_MKDIR, path); }
 static inline int sys_stat(const char *path, vfs_stat_t *st) { return SYS2(SYSCALL_STAT, path, st); }
+static inline int sys_set_attr(const char *path, uint8_t attr, uint8_t mask) { return SYS3(SYSCALL_SET_ATTR, path, attr, mask); }
+static inline int sys_get_attr(const char *path, uint8_t *attr) { return SYS2(SYSCALL_GET_ATTR, path, attr); }
 static inline int sys_chdir(const char *path) { return SYS1(SYSCALL_CHDIR, path); }
 static inline int sys_getcwd(char *buf, size_t n) { return SYS2(SYSCALL_GETCWD, buf, n); }
 

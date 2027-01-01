@@ -229,6 +229,8 @@ static int syscall_is_fs(uint32_t nr)
     case SYSCALL_UNLINK:
     case SYSCALL_MKDIR:
     case SYSCALL_STAT:
+    case SYSCALL_SET_ATTR:
+    case SYSCALL_GET_ATTR:
         return 1;
     default:
         return 0;
@@ -725,6 +727,34 @@ static uintptr_t syscall_dispatch(const struct syscall_regs *regs,
         if (rc != VFS_OK)
             return rc;
         return copy_to_user((void *)(uintptr_t)regs->arg1, &st, sizeof(st))
+                   ? VFS_ERR_INVAL
+                   : VFS_OK;
+    }
+
+    case SYSCALL_SET_ATTR:
+    {
+        char p[PATH_MAX_K];
+        if (!upath_copy(regs->arg0, p, sizeof(p)))
+            return VFS_ERR_INVAL;
+        uint32_t attr = (uint32_t)regs->arg1;
+        uint32_t mask = (uint32_t)regs->arg2;
+        if (attr > 0xFFu || mask > 0xFFu)
+            return VFS_ERR_INVAL;
+        return vfs_setattr(p, (uint8_t)attr, (uint8_t)mask);
+    }
+
+    case SYSCALL_GET_ATTR:
+    {
+        char p[PATH_MAX_K];
+        if (!upath_copy(regs->arg0, p, sizeof(p)))
+            return VFS_ERR_INVAL;
+        if (!regs->arg1)
+            return VFS_ERR_INVAL;
+        uint8_t attr = 0;
+        int rc = vfs_getattr(p, &attr);
+        if (rc != VFS_OK)
+            return rc;
+        return copy_to_user((void *)(uintptr_t)regs->arg1, &attr, sizeof(attr))
                    ? VFS_ERR_INVAL
                    : VFS_OK;
     }

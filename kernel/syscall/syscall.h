@@ -151,6 +151,19 @@ struct syscall_regs;
 #define SYSCALL_UNLINK 707  /* (path), каталог — только пустой */
 #define SYSCALL_MKDIR 708   /* (path) */
 #define SYSCALL_STAT 709    /* (path, stat) */
+#define SYSCALL_SET_ATTR 710 /* (path, attr, mask) -> 0 | VFS_ERR_* */
+#define SYSCALL_GET_ATTR 711 /* (path, uint8_t *attr) -> 0 | VFS_ERR_* */
+
+/* Атрибуты DIR_Attr. */
+#ifndef FS_ATTR_READ_ONLY
+#define FS_ATTR_READ_ONLY 0x01u
+#define FS_ATTR_HIDDEN 0x02u
+#define FS_ATTR_SYSTEM 0x04u
+#define FS_ATTR_VOLUME_ID 0x08u
+#define FS_ATTR_DIRECTORY 0x10u
+#define FS_ATTR_ARCHIVE 0x20u
+#define FS_ATTR_SETTABLE_MASK (FS_ATTR_READ_ONLY | FS_ATTR_HIDDEN | FS_ATTR_SYSTEM | FS_ATTR_ARCHIVE)
+#endif
 
 #define O_RDONLY 0x0000
 #define O_WRONLY 0x0001
@@ -179,8 +192,9 @@ struct syscall_regs;
 #define VFS_ERR_IO -11
 #define VFS_ERR_NOSYS -12
 
-#define VFS_NAME_MAX 64
-#define VFS_PATH_MAX 512
+/* 255 символов UTF-16 -> до 765 байт UTF-8 + NUL. */
+#define VFS_NAME_MAX 766
+#define VFS_PATH_MAX 1024
 
 #define VFS_TYPE_FILE 0
 #define VFS_TYPE_DIR 1
@@ -205,6 +219,10 @@ typedef struct
 #define TIOCCLEAR 3     /* очистить экран */
 #define TIOCBACKSPACE 4 /* стереть arg символов перед курсором, 0 — один */
 #define TIOCSETCURSOR 5
+
+/* FAT_IOC_GET_ATTR -> DIR_Attr; FAT_IOC_SET_ATTR: arg = attr | (mask << 8). */
+#define FAT_IOC_GET_ATTR 0x46415401u
+#define FAT_IOC_SET_ATTR 0x46415402u
 
 /* /dev/console: read() отдаёт размер текстовой сетки терминала (не экрана в пикселях) */
 typedef struct

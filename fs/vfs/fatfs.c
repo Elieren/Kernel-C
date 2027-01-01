@@ -15,6 +15,8 @@ static int to_vfs_error(long rc)
     case FS_ERR_INVALID_ARG:
     case FS_ERR_BAD_NAME:
         return VFS_ERR_INVAL;
+    case FS_ERR_ACCESS:
+        return VFS_ERR_ACCES;
     case FS_ERR_NOT_DIR:
         return VFS_ERR_NOTDIR;
     case FS_ERR_EXISTS:
@@ -31,18 +33,23 @@ static int to_vfs_error(long rc)
     }
 }
 
-/* "a.tar.gz" -> "a.tar" + "gz"; точка в начале имени расширения не отделяет */
+/* "a.tar.gz" -> "a.tar" + "gz"; точка в начале не отделяет. */
 static void split_name(const char *full, char name[FS_NAME_MAX], char ext[FS_EXT_MAX])
 {
     const char *dot = strrchr(full, '.');
-    size_t len = (dot && dot > full) ? (size_t)(dot - full) : strlen(full);
+    size_t dots = 0;
+    while (full[dots] == '.')
+        dots++;
+    if (dot && (size_t)(dot - full) <= dots)
+        dot = NULL;
+    size_t len = dot ? (size_t)(dot - full) : strlen(full);
 
     if (len >= FS_NAME_MAX)
         len = FS_NAME_MAX - 1;
     memcpy(name, full, len);
     name[len] = '\0';
 
-    strncpy(ext, (dot && dot > full) ? dot + 1 : "", FS_EXT_MAX - 1);
+    strncpy(ext, dot ? dot + 1 : "", FS_EXT_MAX - 1);
     ext[FS_EXT_MAX - 1] = '\0';
 }
 
@@ -251,6 +258,65 @@ static int do_unlink(const char *path)
     return rc == FS_OK ? VFS_OK : to_vfs_error(rc);
 }
 
+static int do_getattr(const char *path, uint8_t *out_attr)
+{
+    fs_entry_t e;
+    char leaf[FS_NAME_MAX];
+    int parent;
+    int id = lookup(path, &e, &parent, leaf);
+    if (id < 0)
+        return id;
+    int attr = fs_get_attr(id);
+    if (attr < 0)
+        return to_vfs_error(attr);
+    *out_attr = (uint8_t)attr;
+    return VFS_OK;
+}
+
+static int do_setattr(const char *path, uint8_t attr, uint8_t mask)
+{
+    fs_entry_t e;
+    char leaf[FS_NAME_MAX];
+    int parent;
+    int id = lookup(path, &e, &parent, leaf);
+    if (id < 0)
+        return id;
+    int rc = fs_set_attr(id, attr, mask);
+    return rc == FS_OK ? VFS_OK : to_vfs_error(rc);
+}
+
+static int do_realpath(const char *path, char *out, size_t size)
+{
+    fs_entry_t e;
+    char leaf[FS_NAME_MAX];
+    int parent;
+    int id = lookup(path, &e, &parent, leaf);
+    if (id < 0)
+        return id;
+    return fs_build_path(id, out, size) ? VFS_OK : VFS_ERR_INVAL;
+}
+
+static long do_ioctl(vfs_file_t *f, uint32_t cmd, uintptr_t arg)
+{
+    if (cmd == FAT_IOC_GET_ATTR)
+    {
+        int attr = fs_get_attr(f->node);
+        if (attr < 0)
+            return to_vfs_error(attr);
+        return attr;
+    }
+    if (cmd == FAT_IOC_SET_ATTR)
+    {
+        if (arg > 0xFFFFu)
+            return VFS_ERR_INVAL;
+        uint8_t attr = (uint8_t)(arg & 0xFFu);
+        uint8_t mask = (uint8_t)((arg >> 8) & 0xFFu);
+        int rc = fs_set_attr(f->node, attr, mask);
+        return rc == FS_OK ? VFS_OK : to_vfs_error(rc);
+    }
+    return VFS_ERR_NOSYS;
+}
+
 static void *do_load(const char *path, size_t *size)
 {
     fs_entry_t e;
@@ -289,6 +355,10 @@ struct fat_call
     size_t size;
     long offset;
     int arg;
+    uint32_t ioctl_cmd;
+    uintptr_t ioctl_arg;
+    uint8_t attr;
+    uint8_t mask;
 };
 
 /* name_job(): упаковка do_name() под fs_call_fn */
@@ -307,6 +377,10 @@ JOB(readdir, return do_readdir(c->f, c->out))
 JOB(stat, return do_stat(c->path, c->out))
 JOB(mkdir, return do_mkdir(c->path))
 JOB(unlink, return do_unlink(c->path))
+JOB(getattr, return do_getattr(c->path, (uint8_t *)c->out))
+JOB(setattr, return do_setattr(c->path, c->attr, c->mask))
+JOB(realpath, return do_realpath(c->path, (char *)c->buf, c->size))
+JOB(ioctl, return do_ioctl(c->f, c->ioctl_cmd, c->ioctl_arg))
 JOB(load, return (long)do_load(c->path, c->out))
 
 static int fat_open(vfs_file_t *f, const char *path, int flags)
@@ -365,6 +439,30 @@ static int fat_unlink(const char *path)
     return (int)fs_call(unlink_job, &c);
 }
 
+static int fat_getattr(const char *path, uint8_t *attr)
+{
+    struct fat_call c = {.path = path, .out = attr};
+    return (int)fs_call(getattr_job, &c);
+}
+
+static int fat_setattr(const char *path, uint8_t attr, uint8_t mask)
+{
+    struct fat_call c = {.path = path, .attr = attr, .mask = mask};
+    return (int)fs_call(setattr_job, &c);
+}
+
+static int fat_realpath(const char *path, char *out, size_t size)
+{
+    struct fat_call c = {.path = path, .buf = out, .size = size};
+    return (int)fs_call(realpath_job, &c);
+}
+
+static long fat_ioctl(vfs_file_t *f, uint32_t cmd, uintptr_t arg)
+{
+    struct fat_call c = {.f = f, .ioctl_cmd = cmd, .ioctl_arg = arg};
+    return fs_call(ioctl_job, &c);
+}
+
 static void *fat_load(const char *path, size_t *size)
 {
     struct fat_call c = {.path = path, .out = size};
@@ -381,5 +479,9 @@ const vfs_ops_t fatfs_ops = {
     .stat = fat_stat,
     .mkdir = fat_mkdir,
     .unlink = fat_unlink,
+    .getattr = fat_getattr,
+    .setattr = fat_setattr,
+    .realpath = fat_realpath,
+    .ioctl = fat_ioctl,
     .load = fat_load,
 };

@@ -283,21 +283,77 @@ int vfs_unlink(const char *path)
     return ops->unlink ? BACKEND_CALL(bkl, ops->unlink(rel)) : VFS_ERR_NOSYS;
 }
 
+int vfs_getattr(const char *path, uint8_t *attr)
+{
+    if (!attr)
+        return VFS_ERR_INVAL;
+    char abs[VFS_PATH_MAX];
+    const vfs_ops_t *ops;
+    const char *rel;
+    uint8_t bkl;
+
+    vfs_kptr_check(path, 1, "getattr.path");
+    vfs_kptr_check(attr, sizeof(*attr), "getattr.attr");
+
+    int rc = resolve(path, abs, &ops, &bkl, &rel);
+    if (rc != VFS_OK)
+        return rc;
+    return ops->getattr ? BACKEND_CALL(bkl, ops->getattr(rel, attr)) : VFS_ERR_NOSYS;
+}
+
+int vfs_setattr(const char *path, uint8_t attr, uint8_t mask)
+{
+    char abs[VFS_PATH_MAX];
+    const vfs_ops_t *ops;
+    const char *rel;
+    uint8_t bkl;
+
+    vfs_kptr_check(path, 1, "setattr.path");
+
+    int rc = resolve(path, abs, &ops, &bkl, &rel);
+    if (rc != VFS_OK)
+        return rc;
+    return ops->setattr ? BACKEND_CALL(bkl, ops->setattr(rel, attr, mask)) : VFS_ERR_NOSYS;
+}
+
 int vfs_chdir(const char *path)
 {
     char abs[VFS_PATH_MAX];
+    const vfs_ops_t *ops;
+    const char *rel;
+    uint8_t bkl;
     vfs_stat_t st;
 
     vfs_kptr_check(path, 1, "chdir.path");
 
-    int rc = vfs_stat(path, &st);
+    int rc = resolve(path, abs, &ops, &bkl, &rel);
+    if (rc != VFS_OK)
+        return rc;
+    rc = BACKEND_CALL(bkl, ops->stat(rel, &st));
     if (rc != VFS_OK)
         return rc;
     if (st.type != VFS_TYPE_DIR)
         return VFS_ERR_NOTDIR;
 
+    char canon[VFS_PATH_MAX];
+    if (ops->realpath &&
+        BACKEND_CALL(bkl, ops->realpath(rel, canon, sizeof(canon))) == VFS_OK &&
+        canon[0] == '/')
+    {
+        size_t mlen = (size_t)(rel - abs);
+        if (mlen && abs[mlen - 1] == '/')
+            mlen--;
+        size_t clen = strlen(canon);
+        if (mlen + clen < sizeof(abs))
+        {
+            if (clen == 1 && mlen)
+                abs[mlen] = '\0';
+            else
+                memmove(abs + mlen, canon, clen + 1);
+        }
+    }
+
     task_t *cur = get_current_task();
-    vfs_path_join(cur->cwd, path, abs); /* stat уже проверил длину */
     memcpy(cur->cwd, abs, sizeof(abs));
     return VFS_OK;
 }
